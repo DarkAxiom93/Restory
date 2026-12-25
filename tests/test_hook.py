@@ -5,9 +5,9 @@ from __future__ import annotations
 import io
 import json
 
+from restory import allowlist, snapshot, store
 from restory import classify as classify_mod
 from restory import hook as hook_mod
-from restory import store
 from restory.config import find_repo_root
 
 
@@ -68,6 +68,44 @@ def test_safe_call_approves_with_a_clean_reason(monkeypatch, tmp_path):
     decision = _run_hook(monkeypatch, payload)
     assert decision["decision"] == "approve"
     assert "[" not in decision.get("reason", "")
+
+
+def _powershell(command: str, cwd, event: str = "PreToolUse") -> dict:
+    return {
+        "tool_name": "PowerShell",
+        "tool_input": {"command": command},
+        "cwd": str(cwd),
+        "hook_event_name": event,
+    }
+
+
+def test_powershell_payload_is_blocked(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    decision = _run_hook(monkeypatch, _powershell("git reset --hard", tmp_path))
+    assert decision["decision"] == "block"
+
+
+def test_powershell_command_can_be_allowlisted(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    allowlist.add("git reset --hard")
+    decision = _run_hook(monkeypatch, _powershell("git reset --hard", tmp_path))
+    assert decision["decision"] == "approve"
+
+
+def test_powershell_post_tool_use_takes_a_snapshot(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    shadow, _ = snapshot.ensure_shadow(repo)
+    assert shadow.git_dir.is_relative_to(tmp_path)
+
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    _run_hook(monkeypatch, _powershell("Set-Content a.txt two", repo, "PostToolUse"))
+
+    # The hook already committed the change, so undo reverts it.
+    assert any(c.path == "a.txt" for c in shadow.undo())
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "one\n"
 
 
 def test_warn_downgrade_approves_but_records(monkeypatch, tmp_path):

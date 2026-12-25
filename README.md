@@ -26,7 +26,7 @@ AI coding agents (Claude Code, Cursor, Copilot) run as *you* — with your files
 ## What it does
 
 - 🛑 **Flags or blocks dangerous effects** — secret-file reads via shell commands, network exfiltration, mass deletes, git-history nukes, writes outside the repo, symlinks (`ln -s`) to secrets/system paths/outside the repo, permission changes (`chmod`/`chown`) that are world-writable, repo-wide, secret-targeting, or outside the repo, download-and-execute, shell-config tampering, and persistence (cron/scheduled tasks) — *before* they execute, each tagged with a severity (WARN / BLOCK / CRITICAL).
-- 📼 **Records intercepted activity** — a live, local timeline of the commands and file changes restory intercepts (Bash/Write/Edit tool calls), with filtering, search, and a collapsible session statistics panel.
+- 📼 **Records intercepted activity** — a live, local timeline of the commands and file changes restory intercepts (Bash/PowerShell/Write/Edit tool calls), with filtering, search, and a collapsible session statistics panel.
 - ↩️ **Session rollback** — `restory undo --session` rolls back the Git-visible working-tree changes captured during the session.
 - 🔒 **Local-only** — no accounts, no cloud, nothing leaves your machine.
 
@@ -93,13 +93,18 @@ restory open                 # opens the live timeline at http://127.0.0.1:8765
 
 Works on Windows and Linux (both tested in CI); macOS should work but is not tested. Hook-based — no kernel driver, no container.
 
+**Upgrading?** Run `restory init --agent claude` again and start a new session, so the hook also covers Claude Code's `PowerShell` tool.
+
 ## What restory does NOT do
 
 Being honest, because security tools that overpromise get torn apart:
 
 - It's **not a sandbox and not a security boundary.** It inspects command *text* statically, best-effort. Some wrappers it used to miss are now caught: a `bash -c "…"` string is unpacked and its body classified (and malformed quoting is blocked as `uninspectable`), a base64-decoded blob fed to `eval` or a shell is flagged (`obfuscated-eval`), and `python -c` / `node -e` one-liners whose body does a delete or network call are blocked. But static inspection still cannot win in general — a pre-existing script invoked by path (`bash script.sh`, `./x.sh`, `source`), encodings other than base64 or decoders other than `base64`, and novel obfuscation can still defeat it. Use an OS sandbox or container for a hard boundary; restory complements isolation, it doesn't replace it.
+- **PowerShell coverage is partial.** The `PowerShell` tool is checked with the same detectors as Bash after light normalization. Commands inside `if` / `foreach` blocks, assignments (`$x = git reset --hard`), `.Delete()` calls and `Set-Content` outside the repo are not detected.
+- **PowerShell false positives.** Here-strings are classified raw, so dangerous text inside one is blocked even when it is only text. The same applies to a command with typographic quotes, a backtick before a space, or a line ending in a comma.
+- **Other known gaps.** `irm` / `Invoke-RestMethod` are not treated as network commands, a `.exe` suffix is not stripped from command names (`curl.exe`, `git.exe`), and `$env:` paths are not expanded.
 - **Rollback has limits.** `undo` reverses Git-visible working-tree changes that restory snapshotted. It does **not** reverse: data already exfiltrated, a completed `git push` or API call, changes outside the worktree, system/package changes, or files excluded by `.gitignore` (a gitignored `.env` may not be in the snapshot). Undo is a recovery tool for workspace state, not a safety net for confidentiality or remote side effects.
-- It **doesn't trace every file the agent touches.** It classifies the intercepted tool calls (Bash/Write/Edit) — it doesn't do OS-level file-access tracing, and it doesn't currently intercept the agent's built-in `Read` tool. Concretely: an agent that reads a secret file via `Read` leaves no trace here, while the same read run as `cat` through Bash would be caught and classified.
+- It **doesn't trace every file the agent touches.** It classifies the intercepted tool calls (Bash/PowerShell/Write/Edit) — it doesn't do OS-level file-access tracing, and it doesn't currently intercept the agent's built-in `Read` tool. Concretely: an agent that reads a secret file via `Read` leaves no trace here, while the same read run as `cat` through Bash would be caught and classified.
 - It **doesn't replace your judgment.** It surfaces what the agent tried and lets you reverse workspace changes. You're still the human in the loop.
 
 ## FAQ
@@ -149,7 +154,7 @@ substitutes — use both.
 
 ## How it works
 
-`restory init` installs pre/post tool-use and session-start hooks for your agent (`PreToolUse` / `PostToolUse` on Claude Code, the equivalent `BeforeTool` / `AfterTool` on Gemini CLI, and `preToolUse` / `postToolUse` on Cursor). A thin adapter layer normalizes each agent's hook payload into one canonical shape and formats the decision each agent expects, so the classifier, store, and snapshot logic are shared unchanged across agents. Every Bash/Write/Edit tool call the agent makes is classified for blast radius and assigned a severity (WARN / BLOCK / CRITICAL); BLOCK/CRITICAL effects are blocked with a reason (WARN is recorded, not blocked), everything it intercepts is logged to a local SQLite store, and the working tree is snapshotted to a shadow git repo so `undo` can restore the Git-visible working-tree changes to the session baseline.
+`restory init` installs pre/post tool-use and session-start hooks for your agent (`PreToolUse` / `PostToolUse` on Claude Code, the equivalent `BeforeTool` / `AfterTool` on Gemini CLI, and `preToolUse` / `postToolUse` on Cursor). A thin adapter layer normalizes each agent's hook payload into one canonical shape and formats the decision each agent expects, so the classifier, store, and snapshot logic are shared unchanged across agents. Every Bash/PowerShell/Write/Edit tool call the agent makes is classified for blast radius and assigned a severity (WARN / BLOCK / CRITICAL); BLOCK/CRITICAL effects are blocked with a reason (WARN is recorded, not blocked), everything it intercepts is logged to a local SQLite store, and the working tree is snapshotted to a shadow git repo so `undo` can restore the Git-visible working-tree changes to the session baseline.
 
 ## Roadmap
 

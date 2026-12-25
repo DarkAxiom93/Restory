@@ -46,11 +46,11 @@ def _read_payload(stream) -> dict:
 def _command_string(payload: dict) -> str:
     """The exact command text the allowlist matches against.
 
-    The allowlist is command-string based, so it only applies to Bash tool
-    calls; file operations (Write/Edit) have no command to allowlist and always
+    The allowlist is command-string based, so it only applies to Bash and
+    PowerShell tool calls; file operations (Write/Edit) have no command to allowlist and always
     fall through to normal classification.
     """
-    if payload.get("tool_name") != "Bash":
+    if payload.get("tool_name") not in ("Bash", "PowerShell"):
         return ""
     tool_input = payload.get("tool_input") or {}
     return str(tool_input.get("command", ""))

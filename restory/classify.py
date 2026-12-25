@@ -133,6 +133,10 @@ _LIST_CMDS = {"get-childitem", "gci", "ls", "dir"}
 # Matched against the whole token, so ``-Force`` is not mistaken for one.
 _RM_RECURSIVE_BUNDLE = re.compile(r"-[dfiprvwx]*r[dfiprvwx]*", re.I)
 
+# PowerShell common switches that take a ``:value`` and never make a delete
+# recursive, although their names contain an "r".
+_NON_RECURSE_SWITCHES = {"-confirm", "-force", "-erroraction", "-whatif", "-verbose"}
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
 
 # Redirect targets that discard output rather than writing a real file.
@@ -290,6 +294,101 @@ def _tokenize(segment: str) -> list[str]:
     if tokens:
         tokens[0] = tokens[0].strip("(){}")
     return tokens
+
+
+def _normalize_powershell(command: str) -> str:
+    """Rewrite PowerShell syntax so the Bash detectors read it correctly.
+
+    Tracking quotes: joins backtick line continuations and drops other
+    backticks, removes comments, turns newlines outside quotes into ``;``
+    (or a space after/before a pipeline operator), strips a leading ``&``/``.``
+    call operator, and turns ``\\`` into ``/``.
+    """
+    text = command.replace("\r\n", "\n")
+    out: list[str] = []
+    quote = ""  # the open quote character, if any
+    at_start = True  # at the start of a command
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if c == "`":
+            if nxt == "\n":
+                out.append(" ")
+                i += 2
+            elif nxt in ("'", '"') and quote != "'":
+                i += 2  # an escaped quote is data; it must not open/close one
+            elif nxt == "`" and quote != "'":
+                i += 2  # a literal backtick; it must not escape what follows
+            else:
+                i += 1
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+            out.append(c)
+            i += 1
+            continue
+        if c == "<" and nxt == "#":
+            end = text.find("#>", i + 2)
+            if end >= 0:
+                out.append(" ")
+                i = end + 2
+                continue
+        if c == "#" and (i == 0 or text[i - 1] in " \t\n;|&(){}"):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if at_start and (
+            (c == "&" and nxt != "&") or (c == "." and nxt in (" ", "\t", "'", '"'))
+        ):
+            i += 1
+            continue
+        if c == "\n":
+            before = "".join(out).rstrip()
+            continued = before.endswith(("|", "&&")) or text[i:].lstrip().startswith("|")
+            out.append(" " if continued else ";")
+            at_start = at_start if continued else True
+            i += 1
+            continue
+        if c in "'\"":
+            quote = c
+        if c in ";|&({":
+            at_start = True
+        elif c not in " \t":
+            at_start = False
+        out.append(c)
+        i += 1
+    if quote:
+        # Unterminated quote: we cannot tell what is quoted, so fail closed and
+        # read every line as code.
+        return _normalize_powershell(re.sub(r"['\"]", "", text).replace("#", " "))
+    return "".join(out).replace("\\", "/")
+
+
+# PowerShell syntax ``_normalize_powershell`` does not model: typographic
+# quotes, a backtick before a space, a line ending in a comma (a comment may
+# follow it) and here-strings.
+_PS_UNMODELED = re.compile(
+    r"""[‘’‚‛“”„]|`[^\S\n]|,[ \t]*(?:(?:\#|<\#).*)?$|@['"]""", re.M
+)
+
+
+def _powershell_readings(command: str) -> list[str]:
+    """The strings to classify for a PowerShell ``command``.
+
+    Normally just the normalized command. With unmodeled syntax we cannot tell
+    what is a string or a comment, so also read the raw text as code, both line
+    by line and with newlines as spaces. Extra readings only add tags.
+    """
+    text = command.replace("\r\n", "\n")
+    readings = [_normalize_powershell(text)]
+    if _PS_UNMODELED.search(text):
+        raw = re.sub(r"""['"‘’‚‛“”„]""", "", text).replace("#", " ")
+        readings.append(_normalize_powershell(raw))
+        readings.append(_normalize_powershell(raw.replace("\n", " ")))
+    return readings
 
 
 def _split_on_pipe(command: str) -> list[str]:
@@ -622,6 +721,8 @@ def _is_recursive_delete_flag(token: str) -> bool:
     if low[1:].isalpha():
         return bool(_RM_RECURSIVE_BUNDLE.fullmatch(low)) or _is_recurse_switch(low)
     name, _, value = low.partition(":")
+    if name in _NON_RECURSE_SWITCHES:
+        return False
     switched_off = re.fullmatch(r"\$false([)}&<>].*)?", value)
     if len(name) > 1 and "-recurse".startswith(name) and switched_off:
         return False
@@ -1184,6 +1285,12 @@ def classify(tool_call: dict, repo_root: Path | None = None) -> ClassifyResult:
 
     if tool_name == "Bash":
         tags, reasons = _classify_bash(str(tool_input.get("command", "")), root)
+    elif tool_name == "PowerShell":
+        tags, reasons = [], {}
+        for reading in _powershell_readings(str(tool_input.get("command", ""))):
+            found, why = _classify_bash(reading, root)
+            tags += [t for t in found if t not in tags]
+            reasons = {**why, **reasons}
     elif tool_name in ("Write", "Edit", "MultiEdit"):
         tags, reasons = _classify_fileop(tool_name, tool_input, root)
     else:

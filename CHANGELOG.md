@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Claude Code's `PowerShell` tool is now classified, recorded, allowlistable
+  and snapshotted**, like `Bash`. The command is normalized first (backtick
+  continuations, comments, newlines, the `&` / `.` call operators, `\` paths).
+  **Run `restory init --agent claude` again and start a new session:** it adds
+  `PowerShell` to an existing hook matcher. Block reasons show paths with `/`.
+
+### Known limitations
+
+- PowerShell commands inside `if` / `foreach` blocks, assignments
+  (`$x = git reset --hard`), `.Delete()` calls and `Set-Content` outside the
+  repo are not detected.
+- PowerShell false positives: here-strings are classified raw, so dangerous
+  text inside one is blocked even when it is only text. The same applies to a
+  command with typographic quotes, a backtick before a space, or a line ending
+  in a comma.
+- `irm` / `Invoke-RestMethod` are not treated as network commands, a `.exe`
+  suffix is not stripped from command names (`curl.exe`, `git.exe`), and
+  `$env:` paths are not expanded.
+
 ## [1.1.0] - 2026-10-30
 
 A feature release folding in six parallel branches. All 1.0.x security

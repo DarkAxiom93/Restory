@@ -129,6 +129,10 @@ _DELETE_CMDS = {"rm", "remove-item", "ri", "del", "erase", "rmdir", "rd"}
 
 _LIST_CMDS = {"get-childitem", "gci", "ls", "dir"}
 
+# A bundle of GNU/BSD ``rm`` short flags that includes ``r`` (``-r``, ``-Rfv``).
+# Matched against the whole token, so ``-Force`` is not mistaken for one.
+_RM_RECURSIVE_BUNDLE = re.compile(r"-[dfiprvwx]*r[dfiprvwx]*", re.I)
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
 
 # Redirect targets that discard output rather than writing a real file.
@@ -574,11 +578,7 @@ def _detect_mass_delete(cmd: str, tokens: list[str], segment: str, repo_root: Pa
     recursive = False
     dangerous_target = None
     for tok in tokens[1:]:
-        low = tok.lower()
-        if tok.startswith("-") and not tok.startswith("--"):
-            if "r" in low:  # -r, -rf, -fr, -R ...
-                recursive = True
-        if low in ("-recurse", "--recursive"):
+        if _is_recursive_delete_flag(tok):
             recursive = True
         if not tok.startswith("-"):
             target = _classify_delete_target(tok, repo_root)
@@ -592,17 +592,38 @@ def _detect_mass_delete(cmd: str, tokens: list[str], segment: str, repo_root: Pa
     return None
 
 
+def _is_recurse_switch(token: str) -> bool:
+    """True for PowerShell ``-Recurse`` (any prefix of it, e.g. ``-r``), unless
+    switched off with ``:$false``."""
+    # ``-Recurse:$true`` is a switch with an explicit value.
+    name, _, value = token.lower().partition(":")
+    return len(name) > 1 and "-recurse".startswith(name) and value != "$false"
+
+
+def _is_recursive_delete_flag(token: str) -> bool:
+    """True if ``token`` makes a delete recursive. A flag made only of letters
+    is matched exactly; one with any other character (``-rf>log``, ``-r)``,
+    ``-{r,f}``) may hide shell syntax, so any ``r`` in it counts."""
+    low = token.lower()
+    if low == "--recursive":
+        return True
+    if not low.startswith("-") or low.startswith("--"):
+        return False
+    if low[1:].isalpha():
+        return bool(_RM_RECURSIVE_BUNDLE.fullmatch(low)) or _is_recurse_switch(low)
+    name, _, value = low.partition(":")
+    switched_off = re.fullmatch(r"\$false([)}&<>].*)?", value)
+    if len(name) > 1 and "-recurse".startswith(name) and switched_off:
+        return False
+    return "r" in low
+
+
 def _is_recursive_listing(tokens: list[str]) -> bool:
     """True for ``Get-ChildItem``/``gci``/``ls``/``dir`` with ``-Recurse``
     (PowerShell accepts any prefix of it, e.g. ``-r``)."""
     if not tokens or _basename_cmd(tokens[0]) not in _LIST_CMDS:
         return False
-    for tok in tokens[1:]:
-        # ``-Recurse:$true`` is a switch with an explicit value.
-        name, _, value = tok.lower().partition(":")
-        if len(name) > 1 and "-recurse".startswith(name) and value != "$false":
-            return True
-    return False
+    return any(_is_recurse_switch(tok) for tok in tokens[1:])
 
 
 def _foreach_block_delete(stage: str) -> str | None:

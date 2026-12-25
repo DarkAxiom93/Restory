@@ -729,3 +729,79 @@ def test_piped_mass_delete_lookalikes_are_safe(command, tmp_path):
     result = bash(command, repo_root=tmp_path)
     assert result.tags == []
     assert result.danger is False
+
+
+# --------------------------------------------------------------------------- #
+# Delete flags are whole tokens: an "r" inside -Force is not -Recurse
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -r build",
+        "rm -R build",
+        "rm -rf build",
+        "rm -fr build",
+        "rm -Rfv build",
+        "Remove-Item -Recurse build",
+        "Remove-Item -recurse build",
+        "Remove-Item -Recurse:$true build",
+    ],
+)
+def test_recursive_delete_flags_are_mass_delete(command, tmp_path):
+    (tmp_path / "build").mkdir()
+    result = bash(command, repo_root=tmp_path)
+    assert "mass-delete" in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Remove-Item -Force notes.txt",
+        "rm -f notes.txt",
+        "del notes.txt -ErrorAction SilentlyContinue",
+        "Remove-Item -Recurse:$false x",
+    ],
+)
+def test_non_recursive_delete_flags_are_safe(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False
+
+
+# --------------------------------------------------------------------------- #
+# Shell characters glued to a delete flag must not hide the recursion
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm build -rf>/dev/null",
+        "rm build -rf>log.txt",
+        "rm build -rf&",
+        "(cd sub && rm build -rf)",
+        "(cd sub; Remove-Item build -Recurse)",
+        "rm -{r,f} build",
+        "rm -r{f,} build",
+    ],
+)
+def test_delete_flag_with_shell_characters_is_mass_delete(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert "mass-delete" in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(cd sub; Remove-Item x -Recurse:$false)",
+        "Remove-Item x -Recurse:$false>log.txt",
+    ],
+)
+def test_recurse_false_with_shell_characters_is_safe(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False

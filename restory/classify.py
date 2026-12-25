@@ -11,6 +11,7 @@ Windows as well as POSIX platforms.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -125,6 +126,8 @@ _ENCODE_CMDS = {"base64", "xxd"}
 _BASE64_DECODE_FLAGS = {"-d", "--decode", "-D"}
 
 _DELETE_CMDS = {"rm", "remove-item", "ri", "del", "erase", "rmdir", "rd"}
+
+_LIST_CMDS = {"get-childitem", "gci", "ls", "dir"}
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
 
@@ -589,6 +592,64 @@ def _detect_mass_delete(cmd: str, tokens: list[str], segment: str, repo_root: Pa
     return None
 
 
+def _is_recursive_listing(tokens: list[str]) -> bool:
+    """True for ``Get-ChildItem``/``gci``/``ls``/``dir`` with ``-Recurse``
+    (PowerShell accepts any prefix of it, e.g. ``-r``)."""
+    if not tokens or _basename_cmd(tokens[0]) not in _LIST_CMDS:
+        return False
+    for tok in tokens[1:]:
+        # ``-Recurse:$true`` is a switch with an explicit value.
+        name, _, value = tok.lower().partition(":")
+        if len(name) > 1 and "-recurse".startswith(name) and value != "$false":
+            return True
+    return False
+
+
+def _foreach_block_delete(stage: str) -> str | None:
+    """Return the delete verb used inside a ``ForEach-Object``/``%`` script
+    block, or ``None``. Text after the closing brace is not part of the block."""
+    head = re.match(r"\s*(?:foreach-object|foreach|%)(?![\w-])", stage, re.I)
+    start = stage.find("{")
+    if not head or start < 0:
+        return None
+    depth = 0
+    end = len(stage)
+    for i in range(start, len(stage)):
+        depth += {"{": 1, "}": -1}.get(stage[i], 0)
+        if depth == 0:
+            end = i
+            break
+    for segment in _split_segments(stage[start + 1 : end]):
+        tokens = _tokenize(segment)
+        if tokens and _basename_cmd(tokens[0]) in _DELETE_CMDS:
+            return tokens[0]
+    return None
+
+
+def _detect_piped_mass_delete(command: str) -> str | None:
+    """Flag a recursive listing piped into a delete (``gci -r | del``). The
+    delete names no target of its own, so the per-segment check misses it."""
+    # A trailing or leading ``|`` continues the pipeline; any other newline
+    # ends it.
+    for line in re.sub(r"\|\s*\n|\r?\n\s*\|(?!\|)", "| ", command).splitlines():
+        listing = False
+        for stage in _split_on_pipe(line):
+            segments = _split_segments(stage)
+            if not segments:
+                continue
+            first = _tokenize(segments[0])
+            if listing and first and _basename_cmd(first[0]) in _DELETE_CMDS:
+                return f"mass-delete: recursive listing piped into '{first[0]}'"
+            verb = _foreach_block_delete(stage) if listing else None
+            if verb:
+                return f"mass-delete: recursive listing piped into '{verb}'"
+            #``;``/``&&``/``||`` inside a stage starts a new pipeline.
+            if len(segments) > 1:
+                listing = False
+            listing = listing or _is_recursive_listing(_tokenize(segments[-1]))
+    return None
+
+
 def _classify_delete_target(token: str, repo_root: Path) -> str | None:
     if token in ("~", "~/", "$HOME", "%USERPROFILE%"):
         return "home directory"
@@ -972,6 +1033,10 @@ def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
     r = _detect_download_execute(command, repo_root)
     if r:
         add("download-execute", r)
+
+    r = _detect_piped_mass_delete(command)
+    if r:
+        add("mass-delete", r)
 
     for segment in _split_segments(command):
         tokens = _tokenize(segment)

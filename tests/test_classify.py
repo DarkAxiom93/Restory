@@ -652,3 +652,80 @@ def test_downgrading_a_tag_to_warn_approves_but_still_records(tmp_path, monkeypa
     assert result.severity == WARN
     assert result.danger is False  # approve-but-record
     assert "write-outside-repo" in result.tags  # still recorded
+
+
+# --------------------------------------------------------------------------- #
+# Piped mass delete: recursive listing feeding a delete cmdlet
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-ChildItem -Recurse -File | Remove-Item",
+        "gci -r | del",
+        "ls -Recurse | rm",
+        # A filter between the listing and the delete does not make it safe.
+        "gci -Recurse | Where-Object Length -gt 0 | Remove-Item",
+        # Not the first statement of the command.
+        "cd build; gci -r | del",
+        "cd build\nGet-ChildItem -Recurse |\n  Remove-Item",
+    ],
+)
+def test_recursive_listing_piped_to_delete_is_mass_delete(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert "mass-delete" in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-ChildItem -Recurse | Select-Object Name",
+        # The pipeline ends at `;`, so the later delete is not fed by the listing.
+        "gci -r | Select-Object Name; del notes.txt",
+        "gci -r\ndel notes.txt",
+    ],
+)
+def test_recursive_listing_without_piped_delete_is_safe(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Explicit switch value on -Recurse.
+        "Get-ChildItem -Recurse:$true | Remove-Item",
+        "gci -r:$true | del",
+        # Delete inside a ForEach-Object script block.
+        "gci -r | ForEach-Object { Remove-Item $_ }",
+        "gci -r | % { rm $_ }",
+        "gci -r | %{rm $_}",
+        "gci -r | foreach { Write-Host $_; del $_ }",
+        # Leading pipe on the next line.
+        "Get-ChildItem -Recurse\n| Remove-Item",
+        "Get-ChildItem -Recurse\r\n  | Remove-Item",
+    ],
+)
+def test_piped_mass_delete_bypasses_are_caught(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert "mass-delete" in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-ChildItem -Recurse:$false | Remove-Item",
+        "gci -r | ForEach-Object { $_.Name }",
+        # The delete is outside the script block and not fed by the listing.
+        "gci -r | % { $_.Name }; del notes.txt",
+        "Get-ChildItem -Recurse\n| Select-Object Name",
+    ],
+)
+def test_piped_mass_delete_lookalikes_are_safe(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False

@@ -369,10 +369,16 @@ def _normalize_powershell(command: str) -> str:
 
 # PowerShell syntax ``_normalize_powershell`` does not model: typographic
 # quotes, a backtick before a space, a line ending in a comma (a comment may
-# follow it) and here-strings.
+# follow it), here-strings, "#" inside "${...}", "<#" glued to a word, "#"
+# glued to an operator with a quote after it, and the "--%" token.
 _PS_UNMODELED = re.compile(
-    r"""[‘’‚‛“”„]|`[^\S\n]|,[ \t]*(?:(?:\#|<\#).*)?$|@['"]""", re.M
+    r"""[‘’‚‛“”„]|`[^\S\n]|,[ \t]*(?:(?:\#|<\#).*)?$|@['"]"""
+    r"""|\$\{[^}\n]*\#|[^\s;|&(){}]<\#|[+\-*/%=!,.\[\]]\#[^\n]*['"]|--%""",
+    re.M,
 )
+
+# Characters PowerShell reads as a line end, "-" or a space.
+_PS_EQUIVALENTS = str.maketrans("\r\u2013\u2014\u2015\u00a0", "\n--- ")
 
 
 def _powershell_readings(command: str) -> list[str]:
@@ -382,7 +388,7 @@ def _powershell_readings(command: str) -> list[str]:
     what is a string or a comment, so also read the raw text as code, both line
     by line and with newlines as spaces. Extra readings only add tags.
     """
-    text = command.replace("\r\n", "\n")
+    text = command.replace("\r\n", "\n").translate(_PS_EQUIVALENTS)
     readings = [_normalize_powershell(text)]
     if _PS_UNMODELED.search(text):
         raw = re.sub(r"""['"‘’‚‛“”„]""", "", text).replace("#", " ")

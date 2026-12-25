@@ -969,3 +969,26 @@ def test_powershell_unmodeled_syntax_fails_closed(command, tag, tmp_path):
     r = ps(command, tmp_path)
     assert tag in r.tags
     assert r.danger is True
+
+
+@pytest.mark.parametrize(
+    "command, tag",
+    [
+        # PowerShell reads en/em dashes and horizontal bars as "-".
+        ("Remove-Item build \u2013Recurse \u2013Force", "mass-delete"),
+        ("Remove-Item build \u2014Recurse \u2014Force", "mass-delete"),
+        ("Remove-Item build \u2015Recurse \u2015Force", "mass-delete"),
+        # A lone CR ends a line, and NBSP separates words.
+        ("Get-Date\rgit reset --hard", "git-destructive"),
+        ("git reset\u00a0--hard", "git-destructive"),
+        # "#" or "<#" that does not start a comment, and verbatim arguments.
+        ("Write-Output ${#}; git reset --hard", "git-destructive"),
+        ("Write-Output a<#; git reset --hard #>", "git-destructive"),
+        ("$a=1+#'\n1\ngit reset --hard\n#'", "git-destructive"),
+        ("cmd --% '\ngit reset --hard\n'", "git-destructive"),
+    ],
+)
+def test_powershell_parser_bypasses_are_flagged(command, tag, tmp_path):
+    r = ps(command, tmp_path)
+    assert tag in r.tags
+    assert r.danger is True

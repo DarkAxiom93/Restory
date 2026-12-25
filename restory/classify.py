@@ -114,6 +114,8 @@ _NET_VERBS = {
     "wget",
     "invoke-webrequest",
     "iwr",
+    "invoke-restmethod",
+    "irm",
     "nc",
     "ncat",
     "netcat",
@@ -542,9 +544,10 @@ def _extract_redirect_targets(segment: str) -> list[str]:
 
 
 def _basename_cmd(token: str) -> str:
-    """Return the lowercased command name, stripping any path prefix."""
+    """Return the lowercased command name, stripping any path prefix and a
+    trailing ``.exe``."""
     norm = token.replace("\\", "/")
-    return norm.rsplit("/", 1)[-1].lower()
+    return norm.rsplit("/", 1)[-1].lower().removesuffix(".exe")
 
 
 def _has_unquoted_tilde_target(segment: str) -> bool:
@@ -577,8 +580,28 @@ def _has_unquoted_tilde_target(segment: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 
+# PowerShell spellings of the home directory. ``HOMEDRIVE`` is consumed only
+# when it prefixes ``HOMEPATH``, which together name the home directory.
+_HOME_VARS = re.compile(
+    r"(?:\$(?:env:HOMEDRIVE|\{env:HOMEDRIVE\})(?=\$\{?env:HOMEPATH))?"
+    r"(?:\$(?:env:(?:USERPROFILE|HOMEPATH)|HOME)(?!\w)"
+    r"|\$\{(?:env:(?:USERPROFILE|HOMEPATH)|HOME)\})",
+    re.I,
+)
+
+# Any other PowerShell environment variable.
+_ENV_VAR = re.compile(r"\$\{?env:", re.I)
+
+
 def _resolve_target(raw: str, repo_root: Path) -> Path:
-    """Expand ``~`` and ``%VAR%``/``$VAR`` then resolve relative to repo root."""
+    """Expand ``~`` and ``%VAR%``/``$VAR`` then resolve relative to repo root.
+
+    A path with an unknown ``$env:`` variable could point anywhere, so it
+    resolves to a placeholder outside the repo (fail closed).
+    """
+    raw = _HOME_VARS.sub(lambda _: str(home_dir()), raw)
+    if _ENV_VAR.search(raw):
+        return repo_root.resolve().parent / "<unknown-env-path>"
     expanded = os.path.expandvars(os.path.expanduser(raw))
     p = Path(expanded)
     if not p.is_absolute():

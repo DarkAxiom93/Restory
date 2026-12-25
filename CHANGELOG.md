@@ -24,9 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text inside one is blocked even when it is only text. The same applies to a
   command with typographic quotes, a backtick before a space, or a line ending
   in a comma.
-- `irm` / `Invoke-RestMethod` are not treated as network commands, a `.exe`
-  suffix is not stripped from command names (`curl.exe`, `git.exe`), and
-  `$env:` paths are not expanded.
 
 ## [1.1.0] - 2026-10-30
 

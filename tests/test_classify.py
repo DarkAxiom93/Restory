@@ -805,3 +805,37 @@ def test_recurse_false_with_shell_characters_is_safe(command, tmp_path):
     result = bash(command, repo_root=tmp_path)
     assert result.tags == []
     assert result.danger is False
+
+
+# --------------------------------------------------------------------------- #
+# Subshell / group characters must not become part of the command name
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(rm -rf build)",
+        "(rm -rf ~)",
+        "{ rm -rf build; }",
+        "rm build --recursive>/dev/null",
+    ],
+)
+def test_grouped_delete_is_mass_delete(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert "mass-delete" in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(cd sub && ls)",
+        "{ echo hi; }",
+        'echo "(rm -rf x)"',
+    ],
+)
+def test_grouped_harmless_commands_are_safe(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False

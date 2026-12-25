@@ -276,11 +276,20 @@ def _split_segments(command: str) -> list[str]:
 
 
 def _tokenize(segment: str) -> list[str]:
-    """Tokenize a single command segment, tolerating malformed quoting."""
+    """Tokenize a single command segment, tolerating malformed quoting.
+
+    Subshell/group characters are stripped from the command name, so ``(rm``
+    and ``{ rm`` are both read as ``rm``.
+    """
     try:
-        return shlex.split(segment, posix=True)
+        tokens = shlex.split(segment, posix=True)
     except ValueError:
-        return segment.split()
+        tokens = segment.split()
+    while tokens and not tokens[0].strip("(){}"):
+        del tokens[0]
+    if tokens:
+        tokens[0] = tokens[0].strip("(){}")
+    return tokens
 
 
 def _split_on_pipe(command: str) -> list[str]:
@@ -605,7 +614,8 @@ def _is_recursive_delete_flag(token: str) -> bool:
     is matched exactly; one with any other character (``-rf>log``, ``-r)``,
     ``-{r,f}``) may hide shell syntax, so any ``r`` in it counts."""
     low = token.lower()
-    if low == "--recursive":
+    # A redirect or group character may be glued on (``--recursive>/dev/null``).
+    if re.split(r"[<>&(){}]", low)[0] == "--recursive":
         return True
     if not low.startswith("-") or low.startswith("--"):
         return False

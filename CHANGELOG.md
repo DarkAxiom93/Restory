@@ -7,78 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+A feature and security release. All 1.0.x security behavior is preserved: the
+token + Origin/Host middleware on every `/api/*` route, per-repo session
+scoping, shadow-git config isolation, Markdown backtick escaping, and the
+shared `session_repo_mismatch` guard.
+
+### Upgrading
+
+**Existing installs: rerun `restory init --agent <name>`** (`claude`, `gemini`
+or `cursor`) in each repo, then start a new agent session. It updates the hook
+command in place with `--agent`, and for Claude Code adds `PowerShell` to the
+hook matcher.
+
 ### Added
 
 - **Claude Code's `PowerShell` tool is now classified, recorded, allowlistable
   and snapshotted**, like `Bash`. The command is normalized first (backtick
   continuations, comments, newlines, the `&` / `.` call operators, `\` paths).
-  **Run `restory init --agent claude` again and start a new session:** it adds
-  `PowerShell` to an existing hook matcher. Block reasons show paths with `/`.
-
-### Fixed
-
-- **A command on a new line is now classified.** `echo hi` followed by
-  `rm -rf build` on the next line used to pass. Newlines inside quotes, `$(...)`,
-  backticks and heredoc bodies do not split, and backslash-newline joins lines.
-  Multi-line scripts that passed before can now be blocked.
-- **Code fed to an interpreter is now inspected:** heredocs, here-strings,
-  `-c` / `-lc` / `-e` / `-Command` / `cmd /c` and literal pipes. Shell code is
-  classified like a command; Python and Node code is checked for command
-  execution, deletes and uploads. Nothing is run, and no existing tag is removed.
-  A single-file `os.remove` / `os.unlink` / `fs.unlinkSync` of a literal path
-  inside the repo is allowed, except in `-c` / `-e` code, which stays blocked.
-
-- **A prefix no longer hides a command:** `VAR=x`, `time`, `!`, `if`, `elif`,
-  `while`, `until`, `env`, `sudo`, `nohup`, `command` and `exec`, with their
-  flags (`FOO=1 rm -rf x`, `sudo rm -rf ~`).
-- **More interpreter shapes are inspected:** `bash<<EOF` with no space,
-  delimiters with a dash, a value after an unknown
-  long flag (`bash --rcfile x`), a heredoc with no end line, `tee` / `cat` in the
-  middle of a pipeline, `node -pe`, `python -c'…'`, `$(…)` inside a Python
-  heredoc, and a PowerShell here-string piped to `& python`.
-- **`do`, `then` and `else` no longer hide a command** (`then rm -rf x`).
-- **Only real IP addresses and `localhost` count as local.** `10.evil.com` is now
-  external, and `curl --url=…` is checked.
-- **The hook blocks an empty payload or JSON that is not an object.**
-- **The hook has a time budget.** Classification runs in a child process; if it
-  takes more than 2 seconds, startup included, the call is blocked with
-  `restory internal error: timeout`. This adds a process start to every call.
-- Fewer false positives: `db.exec(…)` in Node code that uses `child_process`, and
-  `python -c` code that only uses `urllib.parse`.
-- Node analysis of a very long identifier is no longer quadratic.
-
-### Known limitations
-
-- Interpreter code is still not caught when it comes from a file or the network
-  (`python script.py`, `curl … | python`, `< file`).
-- Commands run through `xargs`, `ssh`, `docker exec`, `timeout`, `nice`, `doas`,
-  `uv run` and other wrappers are not followed.
-- Also not caught: an interpreter whose unknown short flag takes a value,
-  `pwsh -EncodedCommand`, PowerShell code passed without `-Command`, `perl` /
-  `ruby` beyond a keyword check, `rmdir /s` / `del /s`, and `requests.get` with a
-  secret in the URL.
-- Python and Node: variables, `getattr` / `exec`, `Path.unlink`, `os.rmdir`,
-  `socket`, `httpx`, `axios`, `http.request`, aliased JavaScript imports (including
-  `child_process` passed to a second name and then `.exec`) and file writes are
-  not followed. Node is matched by pattern, so code inside a comment
-  can be flagged.
-- PowerShell commands inside `if` / `foreach` blocks, assignments
-  (`$x = git reset --hard`), `.Delete()` calls and `Set-Content` outside the
-  repo are not detected.
-- PowerShell false positives: here-strings are classified raw, so dangerous
-  text inside one is blocked even when it is only text. The same applies to a
-  command with typographic quotes, a backtick before a space, or a line ending
-  in a comma.
-
-## [1.1.0] - 2026-10-30
-
-A feature release folding in six parallel branches. All 1.0.x security
-behavior is preserved: the token + Origin/Host middleware on every `/api/*`
-route, per-repo session scoping, shadow-git config isolation, Markdown
-backtick escaping, and the shared `session_repo_mismatch` guard.
-
-### Added
-
+  Block reasons show paths with `/`.
 - **Severity levels (WARN / BLOCK / CRITICAL).** Every intercepted command now
   carries a severity, surfaced in the block reason shown to the agent, a new
   column in the TUI and browser timelines, and the report/export. `WARN` is an
@@ -111,8 +59,64 @@ backtick escaping, and the shared `session_repo_mismatch` guard.
 
 - **Closed two known classifier bypass gaps**: base64-decoded blobs executed
   behind `eval`, and nested shell strings (`bash -c "…"`). The self-check now
-  reports 49/49 with **zero** known gaps (previously 33/33 with 2 gaps caught
-  only by the undo safety net).
+  covers both (previously they were caught only by the undo safety net).
+
+### Fixed
+
+- **A command on a new line is now classified.** `echo hi` followed by
+  `rm -rf build` on the next line used to pass. Newlines inside quotes, `$(...)`,
+  backticks and heredoc bodies do not split, and backslash-newline joins lines.
+  Multi-line scripts that passed before can now be blocked.
+- **Code fed to an interpreter is now inspected:** heredocs, here-strings,
+  `-c` / `-lc` / `-e` / `-Command` / `cmd /c` and literal pipes. Shell code is
+  classified like a command; Python and Node code is checked for command
+  execution, deletes and uploads. Nothing is run, and no existing tag is removed.
+  A single-file `os.remove` / `os.unlink` / `fs.unlinkSync` of a literal path
+  inside the repo is allowed, except in `-c` / `-e` code, which stays blocked.
+
+- **A prefix no longer hides a command:** `VAR=x`, `time`, `!`, `if`, `elif`,
+  `while`, `until`, `env`, `sudo`, `nohup`, `command` and `exec`, with their
+  flags (`FOO=1 rm -rf x`, `sudo rm -rf ~`).
+- **More interpreter shapes are inspected:** `bash<<EOF` with no space,
+  delimiters with a dash, a value after an unknown
+  long flag (`bash --rcfile x`), a heredoc with no end line, `tee` / `cat` in the
+  middle of a pipeline, `node -pe`, `python -c'…'`, `$(…)` inside a Python
+  heredoc, and a PowerShell here-string piped to `& python`.
+- **`do`, `then` and `else` no longer hide a command** (`then rm -rf x`).
+- **Only real IP addresses and `localhost` count as local.** `10.evil.com` is now
+  external, and `curl --url=…` is checked.
+- **The hook fails closed on internal errors.** An unreadable or empty payload,
+  JSON that is not an object, or a classifier crash blocks the call with
+  `restory internal error: <name>` instead of letting it run.
+- **The hook has a time budget.** Classification runs in a child process; if it
+  takes more than 2 seconds, startup included, the call is blocked with
+  `restory internal error: timeout`. This adds a process start to every call.
+- Fewer false positives: `db.exec(…)` in Node code that uses `child_process`, and
+  `python -c` code that only uses `urllib.parse`.
+- Node analysis of a very long identifier is no longer quadratic.
+
+### Known limitations
+
+- Interpreter code is still not caught when it comes from a file or the network
+  (`python script.py`, `curl … | python`, `< file`).
+- Commands run through `xargs`, `ssh`, `docker exec`, `timeout`, `nice`, `doas`,
+  `uv run` and other wrappers are not followed.
+- Also not caught: an interpreter whose unknown short flag takes a value,
+  `pwsh -EncodedCommand`, PowerShell code passed without `-Command`, `perl` /
+  `ruby` beyond a keyword check, `rmdir /s` / `del /s`, and `requests.get` with a
+  secret in the URL.
+- Python and Node: variables, `getattr` / `exec`, `Path.unlink`, `os.rmdir`,
+  `socket`, `httpx`, `axios`, `http.request`, aliased JavaScript imports (including
+  `child_process` passed to a second name and then `.exec`) and file writes are
+  not followed. Node is matched by pattern, so code inside a comment
+  can be flagged.
+- PowerShell commands inside `if` / `foreach` blocks, assignments
+  (`$x = git reset --hard`), `.Delete()` calls and `Set-Content` outside the
+  repo are not detected.
+- PowerShell false positives: here-strings are classified raw, so dangerous
+  text inside one is blocked even when it is only text. The same applies to a
+  command with typographic quotes, a backtick before a space, or a line ending
+  in a comma.
 
 ## [1.0.7] - 2026-09-05
 

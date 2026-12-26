@@ -5,7 +5,7 @@ restory's core (``classify`` / ``store`` / ``snapshot``) speaks a single
 
     {"tool_name": str, "tool_input": dict, "cwd": str | None, "hook_event_name": str}
 
-with ``tool_name`` in ``{Bash, Write, Edit, MultiEdit}`` and ``hook_event_name``
+with ``tool_name`` in ``{Bash, PowerShell, Write, Edit, MultiEdit}`` and ``hook_event_name``
 in ``{PreToolUse, PostToolUse}`` — the shape Claude Code already emits. Every
 other coding agent restory guards emits its *own* hook payload and expects its
 *own* decision object. An :class:`Adapter` translates both directions so the
@@ -27,6 +27,7 @@ included in ``--all`` with no other change.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ from pathlib import Path
 from . import config
 
 # Canonical tool names restory's classifier understands.
-CANONICAL_MUTATING = ("Bash", "Write", "Edit", "MultiEdit")
+CANONICAL_MUTATING = ("Bash", "PowerShell", "Write", "Edit", "MultiEdit")
 
 DEFAULT_AGENT = "claude"
 
@@ -70,6 +71,46 @@ def _entry_has_command(entries: list, command: str) -> bool:
     )
 
 
+def _upgrade_command(handlers: list, command: str) -> None:
+    """Rewrite a hook installed without ``--agent`` to ``command``, in place."""
+    old, flag, _ = command.partition(" --agent ")
+    if not flag:
+        return
+    for handler in handlers:
+        if isinstance(handler, dict) and handler.get("command") == old:
+            handler["command"] = command
+
+
+def _matcher_covers(matcher: str | None, tool: str) -> bool:
+    if matcher in (None, "", "*"):
+        return True
+    try:
+        return re.fullmatch(matcher, tool) is not None
+    except re.error:
+        return tool in matcher.split("|")
+
+
+def _upgrade_matcher(entries: list, command: str, matcher: str) -> None:
+    """Make an existing install cover every tool named in ``matcher``.
+
+    Only adds missing names. A block shared with someone else's hook is left
+    untouched; the missing names get a block of their own.
+    """
+    ours = [e for e in entries if _entry_has_command([e], command)]
+    missing = "|".join(
+        tool
+        for tool in matcher.split("|")
+        if not any(_matcher_covers(e.get("matcher"), tool) for e in ours)
+    )
+    if not missing:
+        return
+    for entry in ours:
+        if all(isinstance(h, dict) and h.get("command") == command for h in entry["hooks"]):
+            entry["matcher"] = f"{entry['matcher']}|{missing}"
+            return
+    entries.append(_hook_block(command, matcher=missing))
+
+
 def _load_settings(settings_path: Path) -> tuple[dict, Path | None]:
     """Read (and back up) an existing settings file.
 
@@ -102,7 +143,8 @@ def _install_settings_json(
     """Merge restory hook entries into ``settings_path`` without clobbering others.
 
     Idempotent: an entry is only appended if the same ``command`` is not already
-    present for that event.
+    present for that event. An existing entry has its matcher upgraded with any
+    missing tool names.
     """
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings, backup = _load_settings(settings_path)
@@ -110,8 +152,13 @@ def _install_settings_json(
     hooks = settings.setdefault("hooks", {})
     for event in tool_events:
         entries = hooks.setdefault(event, [])
+        for entry in entries:
+            if isinstance(entry, dict):
+                _upgrade_command(entry.get("hooks", []), hook_command)
         if not _entry_has_command(entries, hook_command):
             entries.append(_hook_block(hook_command, matcher=matcher))
+        else:
+            _upgrade_matcher(entries, hook_command, matcher)
 
     sess_entries = hooks.setdefault(session_event, [])
     if not _entry_has_command(sess_entries, session_command):
@@ -157,6 +204,7 @@ def _install_cursor_hooks(
     def _ensure(event: str, command: str, *, matcher: str | None = None,
                 fail_closed: bool = False) -> None:
         entries = hooks.setdefault(event, [])
+        _upgrade_command(entries, command)
         if any(isinstance(e, dict) and e.get("command") == command for e in entries):
             return
         entry: dict = {"command": command}
@@ -251,7 +299,7 @@ class ClaudeAdapter(Adapter):
     config_dirname = ".claude"
     executables = ("claude",)
 
-    _MATCHER = "Bash|Write|Edit|MultiEdit"
+    _MATCHER = "Bash|Write|Edit|MultiEdit|PowerShell"
 
     @classmethod
     def matches(cls, payload: dict) -> bool:

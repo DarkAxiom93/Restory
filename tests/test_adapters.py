@@ -370,8 +370,53 @@ def test_claude_install_targets_claude_dir(tmp_path):
     settings_path = tmp_path / ".claude" / "settings.json"
     assert result.settings_path == settings_path
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "Bash|Write|Edit|MultiEdit"
+    assert (
+        settings["hooks"]["PreToolUse"][0]["matcher"]
+        == "Bash|Write|Edit|MultiEdit|PowerShell"
+    )
     assert "BeforeTool" not in settings["hooks"]
+
+
+def _write_claude_settings(tmp_path, block: dict) -> Path:
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True)
+    hooks = {"PreToolUse": [block], "PostToolUse": [block]}
+    path.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+    return path
+
+
+def _install_claude_twice(tmp_path, settings_path: Path) -> dict:
+    adapter = adapters.get_adapter("claude")
+    adapter.install(tmp_path, "restory hook", "restory session-start")
+    adapter.install(tmp_path, "restory hook", "restory session-start")
+    return json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]
+
+
+def test_claude_install_upgrades_an_old_matcher(tmp_path):
+    ours = {"type": "command", "command": "restory hook"}
+    path = _write_claude_settings(
+        tmp_path, {"matcher": "Bash|Write|Edit|MultiEdit|WebFetch", "hooks": [ours]}
+    )
+
+    hooks = _install_claude_twice(tmp_path, path)
+
+    for event in ("PreToolUse", "PostToolUse"):
+        # The user's own extra match is kept; nothing is duplicated.
+        assert hooks[event] == [
+            {"matcher": "Bash|Write|Edit|MultiEdit|WebFetch|PowerShell", "hooks": [ours]}
+        ]
+
+
+def test_claude_install_leaves_a_shared_block_with_a_foreign_hook_alone(tmp_path):
+    ours = {"type": "command", "command": "restory hook"}
+    foreign = {"type": "command", "command": "keep me"}
+    shared = {"matcher": "Bash|Write|Edit|MultiEdit", "hooks": [foreign, ours]}
+    path = _write_claude_settings(tmp_path, shared)
+
+    hooks = _install_claude_twice(tmp_path, path)
+
+    for event in ("PreToolUse", "PostToolUse"):
+        assert hooks[event] == [shared, {"matcher": "PowerShell", "hooks": [ours]}]
 
 
 # --------------------------------------------------------------------------- #

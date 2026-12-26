@@ -217,6 +217,15 @@ _CODE_NET_KW = (
     "connect(",
 )
 
+# The only heredoc shape whose body is trusted as literal text: the whole
+# command is one ``cat``/``tee`` with a quoted delimiter and plain arguments and
+# redirects. This is an allowlist, so anything else is inspected as before.
+_HEREDOC_PLAIN = r"[ \t\w./~>-]*"
+_LITERAL_HEREDOC = re.compile(
+    rf"""[ \t]*(?:cat|tee)(?=[ \t<>]){_HEREDOC_PLAIN}"""
+    rf"""<<(?P<dash>-?)[ \t]*(?:'(\w+)'|"(\w+)"|\\(\w+))(?=[ \t>]|$){_HEREDOC_PLAIN}"""
+)
+
 # Max recursion depth when unrolling nested command substitutions.
 _MAX_SUBST_DEPTH = 4
 
@@ -435,6 +444,22 @@ def _split_on_pipe(command: str) -> list[str]:
         i += 1
     parts.append(buf)
     return parts
+
+
+def _is_literal_heredoc(command: str) -> bool:
+    """True if ``command`` is only a ``cat``/``tee`` fed by a quoted heredoc, so
+    the shell expands nothing in it. Nothing may follow the terminator."""
+    lines = command.split("\n")
+    head = _LITERAL_HEREDOC.fullmatch(lines[0])
+    if not head:
+        return False
+    delimiter = head[2] or head[3] or head[4]
+    body = lines[1:]
+    if head["dash"]:
+        body = [line.lstrip("\t") for line in body]
+    if delimiter not in body:
+        return False
+    return not any(line.strip() for line in body[body.index(delimiter) + 1 :])
 
 
 def _extract_substitutions(segment: str) -> tuple[list[str], bool]:
@@ -1199,6 +1224,7 @@ def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
     if r:
         add("mass-delete", r)
 
+    literal_heredoc = _is_literal_heredoc(command)
     for segment in _split_segments(command):
         tokens = _tokenize(segment)
         if not tokens:
@@ -1208,7 +1234,9 @@ def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
         # Command substitutions: recursively classify the inner command; if it
         # cannot be parsed (unbalanced), it is uninspectable.
         if depth < _MAX_SUBST_DEPTH:
-            inners, unparseable = _extract_substitutions(segment)
+            inners, unparseable = (
+                ([], False) if literal_heredoc else _extract_substitutions(segment)
+            )
             if unparseable:
                 add(
                     "uninspectable",

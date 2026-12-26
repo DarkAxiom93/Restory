@@ -1088,3 +1088,72 @@ def test_powershell_coverage_gap_neighbors_stay_safe(command, home_and_repo):
     r = ps(command, repo)
     assert r.tags == []
     assert r.danger is False
+
+
+# --------------------------------------------------------------------------- #
+# Heredocs
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > notes.md <<'EOF'\nuse `pytest -q`\nEOF",
+        "tee notes.md <<'EOF'\nuse `pytest -q`\nEOF",
+        "cat > notes.md <<'EOF'\nuse the ` key\nEOF",
+        'tee -a notes.md <<"EOF"\nuse the ` key\nEOF',
+        "cat <<\\EOF > notes.md\n```powershell\nEOF\n",
+        "cat >> notes.md <<-'EOF'\n\tuse the ` key\n\tEOF",
+        "cat > notes.md <<'EOF'\nnever run `rm -rf ~`\nEOF",
+        "cat > notes.md <<'EOF'\nsyntax is $( ...\nEOF",
+    ],
+)
+def test_quoted_heredoc_body_is_literal(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False
+
+
+def test_quoted_heredoc_write_checks_still_apply(tmp_path):
+    result = bash("cat > ../notes.md <<'EOF'\nuse the ` key\nEOF", repo_root=tmp_path)
+    assert result.tags == ["write-outside-repo"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Unquoted: the shell does expand the body.
+        "cat > x <<EOF\n`rm -rf ~`\nEOF",
+        # Commands after the terminator are real code.
+        "cat > x <<'EOF'\nhi\nEOF\necho `rm -rf ~`",
+        "cat > x <<'EOF'\nhi\nEOF\necho `rm -rf ~`\nEOF",
+        # Something else on the opening line.
+        "cat > x <<'EOF' && echo `rm -rf ~`\nhi\nEOF",
+        "echo `rm -rf ~` <<'EOF'\nEOF",
+    ],
+)
+def test_heredoc_lookalikes_stay_flagged(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert "mass-delete" in result.tags
+
+
+@pytest.mark.parametrize(
+    "command, tags",
+    [
+        # The cat/tee exemption must not reach interpreters. These pin the
+        # behavior from before it, including what is not flagged.
+        ("python <<'EOF'\nx = `a`\nEOF", []),
+        ('python3 - <<"EOF"\nprint(1)\nEOF', []),
+        ("python <<'EOF'\nx = '`'\nEOF", []),
+        ("node <<'EOF'\n1\nEOF", []),
+        ("bash <<EOF\necho hi\nEOF", []),
+        ("sh <<\\EOF\necho `\nEOF", ["uninspectable"]),
+        ("bash <<'EOF'\necho `\nEOF", ["uninspectable"]),
+        ("pwsh <<'EOF'\necho `\nEOF", ["uninspectable"]),
+        ("powershell <<'EOF'\necho `\nEOF", ["uninspectable"]),
+        ("python <<'EOF'\nx = `\nEOF", ["uninspectable"]),
+        ("cat <<'EOF' | python\nx = `\nEOF", ["uninspectable"]),
+    ],
+)
+def test_interpreter_heredoc_behavior_is_unchanged(command, tags, tmp_path):
+    assert bash(command, repo_root=tmp_path).tags == tags

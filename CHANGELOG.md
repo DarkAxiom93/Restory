@@ -21,9 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rm -rf build` on the next line used to pass. Newlines inside quotes, `$(...)`,
   backticks and heredoc bodies do not split, and backslash-newline joins lines.
   Multi-line scripts that passed before can now be blocked.
+- **Code fed to an interpreter is now inspected:** heredocs, here-strings,
+  `-c` / `-lc` / `-e` / `-Command` / `cmd /c` and literal pipes. Shell code is
+  classified like a command; Python and Node code is checked for command
+  execution, deletes and uploads. Nothing is run, and no existing tag is removed.
+  A single-file `os.remove` / `os.unlink` / `fs.unlinkSync` of a literal path
+  inside the repo is allowed, except in `-c` / `-e` code, which stays blocked.
 
 ### Known limitations
 
+- Interpreter code is still not caught when it comes from a file or the network
+  (`python script.py`, `curl … | python`, `< file`) or goes through a wrapper
+  (`env`, `sudo`, `timeout`, `xargs`, `docker exec`, `ssh`, `uv run`).
+- Also not caught: `do rm -rf x` / `then rm -rf x` on one line,
+  `pwsh -EncodedCommand`, PowerShell code passed without `-Command`, `perl` /
+  `ruby` beyond a keyword check, `rmdir /s` / `del /s`, and `requests.get` with a
+  secret in the URL. Hosts starting with `10.` are treated as local.
+- Python and Node: variables, `getattr` / `exec`, `Path.unlink`, `os.rmdir`,
+  `socket`, `httpx`, `axios`, `http.request`, aliased JavaScript imports and file
+  writes are not followed. Node is matched by pattern, so code inside a comment
+  can be flagged.
 - PowerShell commands inside `if` / `foreach` blocks, assignments
   (`$x = git reset --hard`), `.Delete()` calls and `Set-Content` outside the
   repo are not detected.

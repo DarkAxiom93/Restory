@@ -10,6 +10,7 @@ Windows as well as POSIX platforms.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shlex
@@ -270,8 +271,10 @@ def _heredoc_end(command: str, start: int, delimiter: str, dash: str) -> int | N
     return None
 
 
-def _scan_newlines(command: str) -> tuple[set[int], set[int]]:
-    """Return ``(separators, continuations)`` as indexes into ``command``.
+def _scan_newlines(command: str) -> tuple[set[int], set[int], list[tuple]]:
+    """Return ``(separators, continuations, heredocs)``; the first two are
+    indexes into ``command``. A heredoc is ``(opener_start, opener_end,
+    body_start, terminator_end, body)``.
 
     A separator is a newline that ends a command: not inside quotes, ``$(...)``,
     backticks or a heredoc body. A continuation is the backslash of a
@@ -281,7 +284,8 @@ def _scan_newlines(command: str) -> tuple[set[int], set[int]]:
     separators: set[int] = set()
     continuations: set[int] = set()
     stack: list[str] = []  # open contexts: ' " ` or ( for $( and its parens
-    heredocs: list[tuple[str, str]] = []  # (delimiter, dash) awaiting a body
+    pending: list[re.Match] = []  # heredoc openers awaiting a body
+    heredocs: list[tuple] = []
     i = 0
     n = len(command)
     while i < n:
@@ -322,17 +326,21 @@ def _scan_newlines(command: str) -> tuple[set[int], set[int]]:
             i += 3
             continue
         elif opener := _HEREDOC_OPEN.match(command, i):
-            heredocs.append((opener[3], opener[1]))
+            pending.append(opener)
             i = opener.end()
             continue
         elif c == "\n":
             body_end = None
             position = i + 1
-            for delimiter, dash in heredocs:
-                end = _heredoc_end(command, position, delimiter, dash)
+            for op in pending:
+                end = _heredoc_end(command, position, op[3], op[1])
                 if end is not None:
+                    body = command[position : max(command.rfind("\n", 0, end), 0)]
+                    if op[1]:
+                        body = "\n".join(x.lstrip("\t") for x in body.split("\n"))
+                    heredocs.append((op.start(), op.end(), position, end, body))
                     body_end, position = end, end + 1
-            heredocs = []
+            pending = []
             if body_end is not None:
                 i = body_end  # the newline after the terminator is examined next
                 continue
@@ -341,13 +349,13 @@ def _scan_newlines(command: str) -> tuple[set[int], set[int]]:
         i += 1
     if stack:
         separators = {k for k, ch in enumerate(command) if ch == "\n"}
-    return separators, continuations
+    return separators, continuations, heredocs
 
 
-def _split_segments(command: str) -> list[str]:
+def _split_segments(command: str, pipes: bool = True) -> list[str]:
     """Split a shell command on ``;`` ``&&`` ``||`` ``|`` and newlines,
-    respecting quotes."""
-    separators, continuations = _scan_newlines(command)
+    respecting quotes. ``pipes=False`` keeps pipelines together."""
+    separators, continuations, _ = _scan_newlines(command)
     segments: list[str] = []
     buf = ""
     in_single = in_double = False
@@ -381,7 +389,7 @@ def _split_segments(command: str) -> list[str]:
                 buf = ""
                 i += 2
                 continue
-            if c in ";|":
+            if c == ";" or (c == "|" and pipes):
                 segments.append(buf)
                 buf = ""
                 i += 1
@@ -1070,7 +1078,7 @@ def _extract_dash_c_body(segment: str) -> tuple[str | None, bool, bool]:
         tokens = segment.split()
         parseable = False
     for idx in range(1, len(tokens)):
-        if tokens[idx] == "-c":
+        if re.fullmatch(r"-[A-Za-z]*c", tokens[idx]):
             body = tokens[idx + 1] if idx + 1 < len(tokens) else None
             return body, parseable, True
     return None, parseable, False
@@ -1291,6 +1299,317 @@ def _detect_persistence(cmd: str, tokens: list[str]) -> str | None:
 
 
 # --------------------------------------------------------------------------- #
+# Code fed to an interpreter
+# --------------------------------------------------------------------------- #
+#
+# Heredoc, here-string, -c / -e / -Command / cmd /c and literal pipes all yield
+# a body, which is analyzed by language. This only ever adds tags.
+
+_PYTHON_NAME = re.compile(r"python(\d+(\.\d+)?)?|pythonw|py")
+
+# PowerShell flags that take a value, so the value is not read as a script file.
+_PS_VALUE_FLAGS = {"-executionpolicy", "-ep", "-windowstyle", "-w", "-version"}
+
+
+def _interpreter_kind(cmd: str) -> str | None:
+    if cmd in _SHELL_CMDS:
+        return "posix"
+    if cmd in ("pwsh", "powershell"):
+        return "powershell"
+    if cmd == "cmd":
+        return "cmd"
+    if cmd in ("node", "nodejs"):
+        return "node"
+    return "python" if _PYTHON_NAME.fullmatch(cmd) else None
+
+
+def _flag_body(kind: str, tokens: list[str]) -> tuple[str, str] | None:
+    """Return ``(form, body)`` for code passed as a command-line argument."""
+    for i in range(1, len(tokens) - 1):
+        token, low = tokens[i], tokens[i].lower()
+        if kind in ("posix", "python") and re.fullmatch(r"-[A-Za-z]*c", token):
+            return "-c", tokens[i + 1]
+        if kind == "node" and low in ("-e", "--eval", "-p", "--print"):
+            return "-e", tokens[i + 1]
+        if kind == "powershell" and len(low) > 1 and "-command".startswith(low):
+            body = " ".join(tokens[i + 1 :])
+            return None if body == "-" else ("-Command", body)
+        if kind == "cmd" and low in ("/c", "/k", "//c"):
+            return "/c", " ".join(tokens[i + 1 :])
+    return None
+
+
+def _reads_stdin(kind: str, tokens: list[str]) -> bool:
+    """True if this interpreter call takes its code from standard input."""
+    args = iter(tokens[1:])
+    for token in args:
+        low = token.lower()
+        if token == "-" or (kind == "posix" and token == "-s"):
+            return True
+        if token.startswith("<<"):
+            if token == "<<<":
+                next(args, None)
+        elif re.match(r"\d*[<>]", token):
+            if token.endswith((">", "<")):
+                next(args, None)
+        elif kind == "cmd" and token.startswith("/"):
+            continue
+        elif (kind == "powershell" and low in _PS_VALUE_FLAGS) or (
+            kind == "python" and token in ("-W", "-X")
+        ):
+            next(args, None)
+        elif kind == "powershell" and len(low) > 1 and "-command".startswith(low):
+            return next(args, None) == "-"
+        elif low in ("-c", "-m", "-e", "--eval", "-file"):
+            return False
+        elif not token.startswith("-"):
+            return False  # a script file
+    return True
+
+
+def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
+    """Return ``(kind, cmd, form, body)`` for each piece of code in ``command``
+    that is literally present and fed to an interpreter."""
+    heredocs = _scan_newlines(command)[2]
+    # Drop the heredoc bodies and number their openers, so that only real
+    # command lines are read below.
+    edits = []
+    for k, (op_start, op_end, body_start, end, _) in enumerate(heredocs):
+        edits += [(op_start, op_end, f"<<HD{k} "), (body_start, end, "")]
+    outer = command
+    for start, end, text in sorted(edits, reverse=True):
+        outer = outer[:start] + text + outer[end:]
+
+    found: list[tuple[str, str, str, str]] = []
+    for statement in _split_segments(outer, pipes=False):
+        stages = _split_on_pipe(statement)
+        for k, stage in enumerate(stages):
+            tokens = _tokenize(stage)
+            if not tokens:
+                continue
+            cmd = _basename_cmd(tokens[0])
+            kind = _interpreter_kind(cmd)
+            if not kind:
+                continue
+            flag = _flag_body(kind, tokens)
+            if flag:
+                found.append((kind, cmd, *flag))
+                continue
+            if not _reads_stdin(kind, tokens):
+                continue
+            ids = re.findall(r"<<HD(\d+)", stage)
+            here_string = re.search(r"<<<\s*(.*)", stage, re.S)
+            if ids:
+                found.append((kind, cmd, "heredoc", heredocs[int(ids[-1])][4]))
+            elif here_string:
+                words = _tokenize(here_string[1])
+                if words:
+                    found.append((kind, cmd, "stdin", words[0]))
+            elif k > 0:
+                source = _tokenize(stages[k - 1])
+                name = _basename_cmd(source[0]) if source else ""
+                fed = re.findall(r"<<HD(\d+)", stages[k - 1])
+                if name in ("echo", "printf", "write-output"):
+                    words = [w for w in source[1:] if w not in ("-e", "-n", "-E")]
+                    found.append((kind, cmd, "stdin", " ".join(words)))
+                elif name in ("cat", "tee") and fed:
+                    found.append((kind, cmd, "heredoc", heredocs[int(fed[-1])][4]))
+    return found
+
+
+def _analyze_body(
+    kind: str, cmd: str, form: str, body: str, repo_root: Path, add, depth: int
+) -> None:
+    """Classify one interpreter body, adding tags through ``add``."""
+    if not body.strip():
+        return
+    if depth >= _MAX_SUBST_DEPTH:
+        add("uninspectable", "uninspectable: interpreter code nested too deeply")
+        return
+
+    def nested(tag: str, reason: str) -> None:
+        add(tag, f"{tag}: {cmd} {form} body: {reason.removeprefix(f'{tag}: ')}")
+
+    if kind == "posix":
+        _process_command(body, repo_root, nested, depth + 1)
+    elif kind == "powershell":
+        for reading in _powershell_readings(body):
+            _process_command(reading, repo_root, nested, depth + 1)
+    elif kind == "cmd":
+        _process_command(body.replace("\\", "/"), repo_root, nested, depth + 1)
+    elif kind == "python":
+        _analyze_python(body, repo_root, nested, depth)
+    else:
+        _analyze_node(body, repo_root, nested, depth)
+
+
+def _code_delete(path: str | None, call: str, lang: str, repo_root: Path, add) -> None:
+    """A single-file delete from code, treated like ``rm`` on one file. ``path``
+    is ``None`` when it is not a literal."""
+    if path is not None and _matches_secret(path):
+        add("read-secret", f"read-secret: {lang} code deletes secret file {path}")
+    if path is None or not _is_inside(_resolve_target(path, repo_root), repo_root):
+        add("uninspectable", f"uninspectable: {lang} code calls {call}")
+
+
+def _code_send(url: str | None, lang: str, add) -> None:
+    host = _extract_host(url) if url else None
+    if host and not _is_local(host):
+        add("net-egress", f"net-egress: {lang} code sends data to external host {host}")
+
+
+_PY_RUN = {"os.system", "os.popen"} | {
+    f"subprocess.{name}"
+    for name in (
+        "run",
+        "call",
+        "Popen",
+        "check_call",
+        "check_output",
+        "getoutput",
+        "getstatusoutput",
+    )
+}
+
+
+def _py_text(node) -> str | None:
+    """The text of a string literal; f-string fields become ``_``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_py_text(part) or "_" for part in node.values)
+    return None
+
+
+def _analyze_python(body: str, repo_root: Path, add, depth: int) -> None:
+    """Parse (never run) Python source and flag dangerous calls."""
+    try:
+        nodes = list(ast.walk(ast.parse(body)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return
+
+    aliases: dict[str, str] = {}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname:
+                    aliases[a.asname] = a.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+
+    def dotted(node) -> str:
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            return f"{dotted(node.value)}.{node.attr}"
+        return ""
+
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        name = dotted(node.func)
+        args = node.args
+        kw = {k.arg: k.value for k in node.keywords if k.arg}
+
+        def arg(index: int, key: str):
+            return args[index] if len(args) > index else kw.get(key)
+
+        if name in _PY_RUN:
+            value = arg(0, "args")
+            if isinstance(value, (ast.List, ast.Tuple)):
+                command = shlex.join(_py_text(e) or "_" for e in value.elts)
+            else:
+                command = _py_text(value)
+            if command:
+                _process_command(command, repo_root, add, depth + 1)
+        elif name == "shutil.rmtree":
+            add("mass-delete", "mass-delete: python code calls shutil.rmtree")
+        elif name in ("os.remove", "os.unlink"):
+            _code_delete(_py_text(arg(0, "path")), name, "python", repo_root, add)
+        elif name in ("requests.post", "requests.put", "requests.patch"):
+            _code_send(_py_text(arg(0, "url")), "python", add)
+        elif name == "requests.request":
+            if (_py_text(arg(0, "method")) or "").upper() in ("POST", "PUT", "PATCH"):
+                _code_send(_py_text(arg(1, "url")), "python", add)
+        elif name == "urllib.request.urlopen":
+            if arg(1, "data") is not None:
+                _code_send(_py_text(arg(0, "url")), "python", add)
+        elif name == "urllib.request.Request":
+            method = (_py_text(kw.get("method")) or "").upper()
+            if arg(1, "data") is not None or method in ("POST", "PUT", "PATCH"):
+                _code_send(_py_text(arg(0, "url")), "python", add)
+
+
+_JS_STRING = r"""(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)"""
+_JS_EXEC = re.compile(
+    rf"\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync)\s*\(\s*({_JS_STRING})"
+    r"(?:\s*,\s*\[([^\]]*)\])?"
+)
+_JS_UNLINK = re.compile(rf"\b(unlink(?:Sync)?)\s*\(\s*(?:({_JS_STRING})\s*(?=[,)]))?")
+
+
+def _js_call_args(body: str, start: int) -> str:
+    """The text from ``start`` up to the parenthesis that closes the call."""
+    depth = 1
+    for i in range(start, len(body)):
+        depth += {"(": 1, ")": -1}.get(body[i], 0)
+        if depth == 0:
+            return body[start:i]
+    return body[start:]
+
+
+def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
+    """Flag dangerous calls in JavaScript source (pattern match, not a parser)."""
+    if "child_process" in body:
+        for m in _JS_EXEC.finditer(body):
+            command = m[1][1:-1]
+            if m[2] is not None:
+                extra = [a[1:-1] for a in re.findall(_JS_STRING, m[2])]
+                command = shlex.join([command, *extra])
+            _process_command(command, repo_root, add, depth + 1)
+
+    if re.search(r"\bfs\b", body):
+        for m in re.finditer(r"\b(rm|rmSync|rmdir|rmdirSync)\s*\(", body):
+            if re.search(r"\brecursive\s*:\s*true\b", _js_call_args(body, m.end())):
+                add("mass-delete", f"mass-delete: node code calls fs.{m[1]} with recursive")
+        for m in _JS_UNLINK.finditer(body):
+            path = m[2][1:-1] if m[2] and "${" not in m[2] else None
+            _code_delete(path, f"fs.{m[1]}", "node", repo_root, add)
+
+    for m in re.finditer(rf"\bfetch\s*\(\s*({_JS_STRING})", body):
+        rest = _js_call_args(body, m.end())
+        if re.search(r"""\bmethod\s*:\s*['"`](POST|PUT|PATCH)\b""", rest, re.I):
+            _code_send(m[1][1:-1], "node", add)
+
+
+# A PowerShell here-string piped into a command.
+_PS_HERE_PIPE = re.compile(
+    r"""@(['"])[ \t]*\n(.*?)\n\1@[ \t]*\|[ \t]*([^\n|;]+)""", re.S
+)
+
+
+def _classify_here_strings(command: str, repo_root: Path):
+    """Analyze PowerShell here-strings piped into an interpreter, from the raw
+    text: normalizing the command does not keep their lines intact."""
+    tags: list[str] = []
+    reasons: dict[str, str] = {}
+
+    def add(tag: str, reason: str) -> None:
+        if tag not in tags:
+            tags.append(tag)
+            reasons[tag] = reason
+
+    for m in _PS_HERE_PIPE.finditer(command.replace("\r\n", "\n")):
+        tokens = _tokenize(m[3].replace("\\", "/"))
+        cmd = _basename_cmd(tokens[0]) if tokens else ""
+        kind = _interpreter_kind(cmd)
+        if kind and _reads_stdin(kind, tokens):
+            _analyze_body(kind, cmd, "stdin", m[2], repo_root, add, 0)
+    return tags, reasons
+
+
+# --------------------------------------------------------------------------- #
 # Tool handlers
 # --------------------------------------------------------------------------- #
 
@@ -1358,8 +1677,6 @@ def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
                         "uninspectable",
                         "uninspectable: nested shell -c string could not be parsed",
                     )
-                elif body and body.strip():
-                    _process_command(body, repo_root, add, depth + 1)
 
         r = _detect_mass_delete(cmd, tokens, segment, repo_root)
         if r:
@@ -1400,6 +1717,9 @@ def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
             if _matches_secret(tok):
                 add("read-secret", f"read-secret: references secret file {tok.lstrip('@')}")
                 break
+
+    for body in _interpreter_bodies(command):
+        _analyze_body(*body, repo_root, add, depth)
 
 
 def _classify_fileop(tool_name: str, tool_input: dict, repo_root: Path):
@@ -1446,8 +1766,10 @@ def classify(tool_call: dict, repo_root: Path | None = None) -> ClassifyResult:
         tags, reasons = _classify_bash(str(tool_input.get("command", "")), root)
     elif tool_name == "PowerShell":
         tags, reasons = [], {}
-        for reading in _powershell_readings(str(tool_input.get("command", ""))):
-            found, why = _classify_bash(reading, root)
+        command = str(tool_input.get("command", ""))
+        results = [_classify_bash(r, root) for r in _powershell_readings(command)]
+        results.append(_classify_here_strings(command, root))
+        for found, why in results:
             tags += [t for t in found if t not in tags]
             reasons = {**why, **reasons}
     elif tool_name in ("Write", "Edit", "MultiEdit"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 
 import pytest
 from typer.testing import CliRunner
@@ -166,7 +167,7 @@ def test_unparseable_url_is_blocked_as_net_egress(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "target, name",
     [
-        (hook_mod, "classify"),
+        (hook_mod, "_classify_within_budget"),
         (hook_mod, "find_repo_root"),
         (hook_mod, "detect_adapter"),
     ],
@@ -217,7 +218,7 @@ def test_unreadable_payload_blocks(monkeypatch, tmp_path, agent, expected, code)
 
 def test_error_shape_ignores_the_payload(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
-    monkeypatch.setattr(hook_mod, "classify", _boom)
+    monkeypatch.setattr(hook_mod, "_classify_within_budget", _boom)
     cursor_shaped = {
         "tool_name": "Shell",
         "tool_input": {"command": "npm test"},
@@ -292,3 +293,84 @@ def test_utf8_bom_payload_is_read_on_a_cp1252_pipe(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.stdout", out)
     hook_mod.main()
     assert json.loads(out.getvalue()) == {"decision": "approve"}
+
+
+@pytest.mark.parametrize("stdin", ["", "  \n", "[]", "1", "null", '"rm -rf ~"'])
+def test_empty_or_non_object_payload_blocks(monkeypatch, tmp_path, stdin):
+    _isolate(monkeypatch, tmp_path)
+    res = CliRunner().invoke(app, ["hook", "--agent", "claude"], input=stdin)
+    assert res.exit_code == 0
+    decision = json.loads(res.stdout.splitlines()[0])
+    assert decision["decision"] == "block"
+    assert decision["reason"].startswith("restory internal error: ")
+
+
+# --------------------------------------------------------------------------- #
+# Time budget: classification that does not finish in time must block
+# --------------------------------------------------------------------------- #
+
+TIMEOUT_DECISION = {"decision": "block", "reason": "restory internal error: timeout"}
+
+
+def test_slow_payload_blocks_within_budget(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    command = "bash <<x\n" * 2000  # heredocs with no end line
+    start = time.perf_counter()
+    decision = _run_hook(monkeypatch, _bash(command, tmp_path), "claude")
+    assert time.perf_counter() - start < 3.0
+    assert decision == TIMEOUT_DECISION
+
+
+def test_stuck_regex_cannot_outlive_the_budget(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    # A backtracking regex never releases the GIL, so a thread could not stop it.
+    stuck = "import re; re.match('(a+)+$', 'a' * 40 + '!')"
+    monkeypatch.setattr(hook_mod, "_WORKER", stuck)
+    start = time.perf_counter()
+    decision = _run_hook(monkeypatch, _bash("npm test", tmp_path), "claude")
+    assert time.perf_counter() - start < 3.0
+    assert decision == TIMEOUT_DECISION
+
+
+@pytest.mark.parametrize(
+    "worker, error",
+    [
+        ("print('{\"error\": \"RecursionError\"}')", "RecursionError"),
+        ("raise SystemExit(3)", "RuntimeError"),
+        ("print('not json')", "JSONDecodeError"),
+    ],
+)
+def test_failing_classifier_process_blocks(monkeypatch, tmp_path, worker, error):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(hook_mod, "_WORKER", worker)
+    decision = _run_hook(monkeypatch, _bash("npm test", tmp_path), "claude")
+    assert decision == {"decision": "block", "reason": f"restory internal error: {error}"}
+
+
+def test_timeout_still_records_and_snapshots(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    shadow, _ = snapshot.ensure_shadow(repo)
+    assert shadow.git_dir.is_relative_to(tmp_path)
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    monkeypatch.setattr(hook_mod, "_WORKER", "import time; time.sleep(30)")
+
+    decision = _run_hook(monkeypatch, _powershell("npm test", repo, "PostToolUse"), "claude")
+
+    assert decision == TIMEOUT_DECISION
+    latest = store.fetch_events(limit=10, repo_root=find_repo_root(repo))[0]
+    assert latest["danger"] is True
+    assert latest["reason"] == TIMEOUT_DECISION["reason"]
+    assert any(c.path == "a.txt" for c in shadow.undo())
+
+
+def test_repo_cannot_replace_the_classifier(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    planted = tmp_path / "restory"
+    planted.mkdir()
+    (planted / "__init__.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    decision = _run_hook(monkeypatch, _bash("git reset --hard", tmp_path), "claude")
+    assert "git-destructive" in decision["reason"]

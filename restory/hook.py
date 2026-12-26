@@ -16,6 +16,7 @@ this entrypoint stays agent-agnostic.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,10 +28,51 @@ from .adapters import (
     detect_adapter,
     get_adapter,
 )
-from .classify import classify
+from .classify import ClassifyResult, is_blocking, severity_for_tags
 from .config import find_repo_root
 
 ALLOWLIST_TAG = "allowlisted-override"
+
+# Seconds the classifier process may take, its startup included.
+TIME_BUDGET = 2.0
+
+# ``-I`` keeps the current directory, which is the repo being guarded, and
+# ``PYTHON*`` variables out of the import path. The argument is where this
+# package was loaded from.
+_WORKER = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from restory.worker import main; main()"
+)
+
+
+class _ClassifyFailed(Exception):
+    """The classifier gave no verdict; the message names why."""
+
+
+def _classify_within_budget(payload: dict, repo_root: Path | None) -> ClassifyResult:
+    """Run :func:`restory.classify.classify` in a child process, which is killed
+    after :data:`TIME_BUDGET` seconds."""
+    request = {"payload": payload, "repo_root": str(repo_root) if repo_root else None}
+    package_parent = str(Path(__file__).resolve().parent.parent)
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", _WORKER, package_parent],
+            input=json.dumps(request).encode("ascii"),
+            stdout=subprocess.PIPE,
+            timeout=TIME_BUDGET,
+        )
+    except subprocess.TimeoutExpired:
+        raise _ClassifyFailed("timeout") from None
+    if done.returncode != 0:
+        raise _ClassifyFailed("RuntimeError")
+    response = json.loads(done.stdout)
+    if "error" in response:
+        raise _ClassifyFailed(str(response["error"]))
+    result = ClassifyResult(**response)
+    # The verdict follows from the tags under this process's severity table.
+    result.severity = severity_for_tags(result.tags)
+    result.danger = is_blocking(result.severity)
+    return result
 
 
 def _read_payload(stream) -> dict:
@@ -38,15 +80,13 @@ def _read_payload(stream) -> dict:
     # which would garble the BOM below and any non-ASCII text.
     buffer = getattr(stream, "buffer", None)
     data = buffer.read().decode("utf-8") if buffer else stream.read()
-    if not data:
-        return {}
     # Windows pipes (e.g. PowerShell) prepend a UTF-8 BOM; strip it and any
     # surrounding whitespace before parsing.
     data = data.lstrip("﻿").strip()
-    if not data:
-        return {}
-    payload = json.loads(data)
-    return payload if isinstance(payload, dict) else {}
+    payload = json.loads(data)  # empty input raises too
+    if not isinstance(payload, dict):
+        raise ValueError("payload is not a JSON object")
+    return payload
 
 
 def _command_string(payload: dict) -> str:
@@ -62,6 +102,49 @@ def _command_string(payload: dict) -> str:
     return str(tool_input.get("command", ""))
 
 
+def _record(
+    payload: dict,
+    raw_payload: dict,
+    repo_root: Path | None,
+    tags: list[str],
+    danger: bool,
+    reason: str,
+):
+    """Store the event and return its id. A store failure is only a warning: it
+    must not change the decision or skip the snapshot."""
+    try:
+        # The raw agent payload is kept verbatim for provenance; the recorded
+        # tool_name is the canonical one.
+        return store.append_event(
+            tool_name=payload.get("tool_name", ""),
+            tags=tags,
+            danger=danger,
+            reason=reason,
+            raw=raw_payload,
+            repo_root=repo_root,
+        )
+    except Exception as exc:
+        print(f"restory: failed to record event: {exc}", file=sys.stderr)
+        return None
+
+
+def _snapshot_after(payload: dict, cwd: str | None, event_id) -> None:
+    """On PostToolUse mutations, snapshot the work tree into the shadow repo
+    (only if watching has already created the shadow). Never break stdout."""
+    if payload.get("hook_event_name") != "PostToolUse" or payload.get(
+        "tool_name"
+    ) not in CANONICAL_MUTATING:
+        return
+    try:
+        from . import snapshot
+
+        shadow = snapshot.get_shadow(Path(cwd) if cwd else None)
+        if shadow.exists():
+            shadow.snapshot(event_id if event_id is not None else "unknown")
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"restory: snapshot failed: {exc}", file=sys.stderr)
+
+
 def _evaluate(adapter, raw_payload: dict):
     """Classify and record one tool call.
 
@@ -74,7 +157,15 @@ def _evaluate(adapter, raw_payload: dict):
     cwd = payload.get("cwd")
     repo_root = find_repo_root(Path(cwd)) if cwd else None
 
-    result = classify(payload, repo_root=repo_root)
+    try:
+        result = _classify_within_budget(payload, repo_root)
+    except _ClassifyFailed as exc:
+        # The call is blocked, but one seen after it ran may have changed files,
+        # so it is still recorded and snapshotted.
+        reason = f"restory internal error: {exc}"
+        event_id = _record(payload, raw_payload, repo_root, [], True, reason)
+        _snapshot_after(payload, cwd, event_id)
+        raise
 
     # User allowlist carve-out: AFTER classification, BEFORE blocking, check
     # whether the user has explicitly, exactly allowlisted this command. If so,
@@ -95,36 +186,9 @@ def _evaluate(adapter, raw_payload: dict):
             tags = [*result.tags, ALLOWLIST_TAG]
             reason = f"{ALLOWLIST_TAG}: user-approved, was [{result.reason}]"
 
-    # Always record the event, even for safe calls. A store failure is only a
-    # warning: it must not change the decision or skip the snapshot below. The
-    # raw agent payload is kept verbatim for provenance; the recorded tool_name
-    # is the canonical one.
-    event_id = None
-    try:
-        event_id = store.append_event(
-            tool_name=payload.get("tool_name", ""),
-            tags=tags,
-            danger=danger,
-            reason=reason,
-            raw=raw_payload,
-            repo_root=repo_root,
-        )
-    except Exception as exc:
-        print(f"restory: failed to record event: {exc}", file=sys.stderr)
-
-    # On PostToolUse mutations, snapshot the work tree into the shadow repo
-    # (only if watching has already created the shadow). Never break stdout.
-    if payload.get("hook_event_name") == "PostToolUse" and payload.get(
-        "tool_name"
-    ) in CANONICAL_MUTATING:
-        try:
-            from . import snapshot
-
-            shadow = snapshot.get_shadow(Path(cwd) if cwd else None)
-            if shadow.exists():
-                shadow.snapshot(event_id if event_id is not None else "unknown")
-        except Exception as exc:  # pragma: no cover - defensive
-            print(f"restory: snapshot failed: {exc}", file=sys.stderr)
+    # Always record the event, even for safe calls.
+    event_id = _record(payload, raw_payload, repo_root, tags, danger, reason)
+    _snapshot_after(payload, cwd, event_id)
 
     # Surface the severity in the block reason the agent shows the user, e.g.
     # ``[CRITICAL] mass-delete: ...``. The stored reason (above) stays clean so
@@ -167,7 +231,8 @@ def main(agent: str | None = None) -> int:
         payload, result, danger, display_reason = _evaluate(adapter, raw_payload)
         decision = adapter.render_decision(danger, display_reason)
     except Exception as exc:
-        error = f"restory internal error: {type(exc).__name__}"
+        name = str(exc) if isinstance(exc, _ClassifyFailed) else type(exc).__name__
+        error = f"restory internal error: {name}"
         print(f"restory: {error}: {exc}", file=sys.stderr)
         decision, code = _render_error(agent, error)
 

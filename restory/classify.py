@@ -11,6 +11,7 @@ Windows as well as POSIX platforms.
 from __future__ import annotations
 
 import ast
+import builtins
 import os
 import re
 import shlex
@@ -255,7 +256,7 @@ _TAG_PRIORITY = (
 
 
 # A heredoc opener. A delimiter starts with a letter or "_", so ``1<<2`` is not one.
-_HEREDOC_OPEN = re.compile(r"""<<(-?)[ \t]*\\?(['"]?)([A-Za-z_]\w*)\2""")
+_HEREDOC_OPEN = re.compile(r"""<<(-?)[ \t]*\\?(['"]?)([A-Za-z_][\w-]*)\2""")
 
 
 def _heredoc_end(command: str, start: int, delimiter: str, dash: str) -> int | None:
@@ -274,7 +275,8 @@ def _heredoc_end(command: str, start: int, delimiter: str, dash: str) -> int | N
 def _scan_newlines(command: str) -> tuple[set[int], set[int], list[tuple]]:
     """Return ``(separators, continuations, heredocs)``; the first two are
     indexes into ``command``. A heredoc is ``(opener_start, opener_end,
-    body_start, terminator_end, body)``.
+    body_start, terminator_end, body)``. With no terminator line the body is the
+    rest of the command and ``terminator_end`` is ``None``.
 
     A separator is a newline that ends a command: not inside quotes, ``$(...)``,
     backticks or a heredoc body. A continuation is the backslash of a
@@ -334,11 +336,15 @@ def _scan_newlines(command: str) -> tuple[set[int], set[int], list[tuple]]:
             position = i + 1
             for op in pending:
                 end = _heredoc_end(command, position, op[3], op[1])
-                if end is not None:
+                if end is None:
+                    body = command[position:]
+                else:
                     body = command[position : max(command.rfind("\n", 0, end), 0)]
-                    if op[1]:
-                        body = "\n".join(x.lstrip("\t") for x in body.split("\n"))
-                    heredocs.append((op.start(), op.end(), position, end, body))
+                if op[1]:
+                    body = "\n".join(x.lstrip("\t") for x in body.split("\n"))
+                heredocs.append((op.start(), op.end(), position, end, body))
+                # Without a terminator the lines are still read as commands too.
+                if end is not None:
                     body_end, position = end, end + 1
             pending = []
             if body_end is not None:
@@ -400,21 +406,154 @@ def _split_segments(command: str, pipes: bool = True) -> list[str]:
     return [s.strip() for s in segments if s.strip()]
 
 
-def _tokenize(segment: str) -> list[str]:
-    """Tokenize a single command segment, tolerating malformed quoting.
+def _words(segment: str) -> list[str]:
+    """Split a segment into words, tolerating malformed quoting."""
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _tokenize(segment: str, prefixes: bool = True) -> list[str]:
+    """The words of a single command segment, starting at the command that runs.
 
     Subshell/group characters are stripped from the command name, so ``(rm``
-    and ``{ rm`` are both read as ``rm``.
+    and ``{ rm`` are both read as ``rm``. Assignments, shell keywords and simple
+    wrappers before it are dropped, so ``if FOO=1 sudo rm`` is read as ``rm``;
+    ``prefixes=False`` keeps them.
     """
-    try:
-        tokens = shlex.split(segment, posix=True)
-    except ValueError:
-        tokens = segment.split()
-    while tokens and not tokens[0].strip("(){}"):
-        del tokens[0]
-    if tokens:
+    tokens = _words(segment)
+    while tokens:
+        if not tokens[0].strip("(){}"):
+            del tokens[0]
+            continue
         tokens[0] = tokens[0].strip("(){}")
+        rest = _strip_prefix(tokens) if prefixes else None
+        # A segment that is only a prefix (``KEY=x``) is kept, so that its
+        # redirects, secrets and substitutions are still checked.
+        if not rest:
+            break
+        tokens = rest
     return tokens
+
+
+def _tokenizer(command: str):
+    """``_tokenize`` for the pieces of ``command``. A line that only appears in
+    a quoted heredoc read by ``cat``, ``tee`` or ``git commit``/``tag`` is text,
+    so its prefixes are not looked through."""
+    spans: list[tuple[int, int]] = []
+    bodies: list[str] = []
+    for op_start, op_end, body_start, end, body in _scan_newlines(command)[2]:
+        if end is None or not set("'\"\\") & set(command[op_start:op_end]):
+            continue
+        head = command[: body_start - 1].rsplit("\n", 1)[-1]
+        if len(_split_on_pipe(head)) > 1:
+            continue  # the body may feed an interpreter
+        owner = next((s for s in _split_segments(head) if "<<" in s), "")
+        words = _words(owner)
+        name = _basename_cmd(words[0].strip("(){}")) if words else ""
+        message = name == "git" and words[1:2] in (["commit"], ["tag"])
+        if name in ("cat", "tee") or message:
+            spans.append((body_start, end))
+            bodies.append(body)
+    outer = command
+    for start, end in reversed(spans):
+        outer = outer[:start] + outer[end:]
+
+    def tokenize(text: str) -> list[str]:
+        first = text.strip().split("\n")[0]
+        is_data = first not in outer and any(first in body for body in bodies)
+        return _tokenize(text, prefixes=not is_data)
+
+    return tokenize
+
+
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(\[[^\]]*\])?\+?=(.*)", re.S)
+
+_KEYWORDS = {"!", "if", "elif", "while", "until", "do", "then", "else"}
+
+# Wrapper name -> (short flags, long flags) that take a value.
+_WRAPPERS = {
+    "env": ("uCSa", ("--unset", "--chdir", "--split-string", "--argv0")),
+    "sudo": (
+        "ugpCDrtTURh",
+        (
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--chdir",
+            "--chroot",
+            "--role",
+            "--type",
+            "--close-from",
+            "--other-user",
+            "--command-timeout",
+        ),
+    ),
+    "nohup": ("", ()),
+    "command": ("", ()),
+    "exec": ("a", ()),
+    "time": ("of", ("--output", "--format")),
+}
+
+
+def _strip_prefix(tokens: list[str]) -> list[str] | None:
+    """``tokens`` without its leading keyword, assignment or wrapper, or
+    ``None`` when the first token is the command itself."""
+    head = tokens[0]
+    if head in _KEYWORDS:
+        return tokens[1:]
+    if m := _ASSIGNMENT.fullmatch(head):
+        return tokens[_assignment_length(tokens, m[2]) :]
+    name = _basename_cmd(head)
+    if name not in _WRAPPERS:
+        return None
+    short_values, long_values = _WRAPPERS[name]
+    i = 1
+    while i < len(tokens) and tokens[i].startswith("-"):
+        flag = tokens[i]
+        i += 1
+        if flag == "--":
+            break
+        if name == "sudo" and (flag == "--list" or re.fullmatch(r"-[AbBEHiklnPSsv]*l", flag)):
+            return None  # only checks the permission
+        if flag.startswith("--"):
+            option, has_value, value = flag.partition("=")
+            if option not in long_values:
+                continue
+            if not has_value:
+                value = tokens[i] if i < len(tokens) else ""
+                i += 1
+        else:
+            if name == "command" and set("vV") & set(flag):
+                return None  # only looks the command up
+            at = next((k for k in range(1, len(flag)) if flag[k] in short_values), 0)
+            if not at:
+                continue
+            option, value = f"-{flag[at]}", flag[at + 1 :]
+            if not value:
+                value = tokens[i] if i < len(tokens) else ""
+                i += 1
+        if name == "env" and option in ("-S", "--split-string"):
+            # The string may start with more ``env`` flags.
+            return ["env", *_words(value), *tokens[i:]]
+    # A wrapper with nothing after it (``env``) is the command.
+    return tokens[i:] or None
+
+
+def _assignment_length(tokens: list[str], value: str) -> int:
+    """How many words an assignment spans: an unquoted ``$(...)``, backtick or
+    array value is split at its spaces."""
+    if not (value.startswith("(") or "$(" in value or "`" in value):
+        return 1
+    depth = ticks = 0
+    for n, token in enumerate(tokens, 1):
+        depth += token.count("(") - token.count(")")
+        ticks += token.count("`")
+        if depth <= 0 and ticks % 2 == 0:
+            return n
+    return 1
 
 
 def _normalize_powershell(command: str) -> str:
@@ -786,7 +925,10 @@ def _is_local(host: str) -> bool:
     h = host.lower()
     if h in _LOCAL_HOSTS:
         return True
-    return h.startswith(("127.", "10.", "192.168.", "169.254.")) or h == "::1"
+    # Digits and dots only (shorthand ``127.1`` too), not a name such as 10.evil.com.
+    if not re.fullmatch(r"\d+(\.\d+){1,3}", h):
+        return False
+    return h.startswith(("127.", "10.", "192.168.", "169.254."))
 
 
 def _is_sensitive_symlink_target(token: str, repo_root: Path) -> bool:
@@ -924,7 +1066,7 @@ def _foreach_block_delete(stage: str) -> str | None:
     return None
 
 
-def _detect_piped_mass_delete(command: str) -> str | None:
+def _detect_piped_mass_delete(command: str, tokenize=_tokenize) -> str | None:
     """Flag a recursive listing piped into a delete (``gci -r | del``). The
     delete names no target of its own, so the per-segment check misses it."""
     # A trailing or leading ``|`` continues the pipeline; any other newline
@@ -935,7 +1077,7 @@ def _detect_piped_mass_delete(command: str) -> str | None:
             segments = _split_segments(stage)
             if not segments:
                 continue
-            first = _tokenize(segments[0])
+            first = tokenize(segments[0])
             if listing and first and _basename_cmd(first[0]) in _DELETE_CMDS:
                 return f"mass-delete: recursive listing piped into '{first[0]}'"
             verb = _foreach_block_delete(stage) if listing else None
@@ -944,7 +1086,7 @@ def _detect_piped_mass_delete(command: str) -> str | None:
             #``;``/``&&``/``||`` inside a stage starts a new pipeline.
             if len(segments) > 1:
                 listing = False
-            listing = listing or _is_recursive_listing(_tokenize(segments[-1]))
+            listing = listing or _is_recursive_listing(tokenize(segments[-1]))
     return None
 
 
@@ -998,13 +1140,13 @@ def _detect_net_egress(cmd: str, tokens: list[str]) -> str | None:
     if cmd not in _NET_VERBS:
         return None
     for tok in tokens[1:]:
-        host = _extract_host(tok)
+        host = _extract_host(tok.removeprefix("--url="))
         if host and not _is_local(host):
             return f"net-egress: {cmd} sends data to external host {host}"
     return None
 
 
-def _detect_pipe_to_shell(command: str) -> str | None:
+def _detect_pipe_to_shell(command: str, tokenize=_tokenize) -> str | None:
     """True if output is piped into a shell, or code is fed to eval/iex.
 
     Covers ``curl ... | sh``, ``base64 -d | bash``, and PowerShell
@@ -1012,7 +1154,7 @@ def _detect_pipe_to_shell(command: str) -> str | None:
     """
     stages = _split_on_pipe(command)
     for idx, stage in enumerate(stages):
-        tokens = _tokenize(stage)
+        tokens = tokenize(stage)
         for tok in tokens:
             if tok.lower() in ("iex", "invoke-expression"):
                 return "pipe-to-shell: Invoke-Expression runs constructed code"
@@ -1035,7 +1177,7 @@ def _command_decodes_base64(command: str) -> bool:
     return any(_is_base64_decode(_tokenize(stage)) for stage in _split_on_pipe(command))
 
 
-def _detect_obfuscated_eval(command: str) -> str | None:
+def _detect_obfuscated_eval(command: str, tokenize=_tokenize) -> str | None:
     """Flag a base64-decoded blob that is then executed.
 
     Two shapes are caught: a ``base64 -d`` stage whose output is piped into a
@@ -1046,14 +1188,14 @@ def _detect_obfuscated_eval(command: str) -> str | None:
     # A decoded blob piped straight into a shell stage.
     stages = _split_on_pipe(command)
     for idx, stage in enumerate(stages[:-1]):
-        if _is_base64_decode(_tokenize(stage)):
-            nxt = _tokenize(stages[idx + 1])
+        if _is_base64_decode(tokenize(stage)):
+            nxt = tokenize(stages[idx + 1])
             if nxt and _basename_cmd(nxt[0]) in _SHELL_CMDS:
                 return "obfuscated-eval: base64-decoded output piped into a shell"
 
     # A decoded blob command-substituted into eval or a shell.
     for segment in _split_segments(command):
-        tokens = _tokenize(segment)
+        tokens = tokenize(segment)
         if not tokens:
             continue
         cmd = _basename_cmd(tokens[0])
@@ -1086,24 +1228,92 @@ def _extract_dash_c_body(segment: str) -> tuple[str | None, bool, bool]:
     return None, parseable, False
 
 
+def _attached_code(tokens: list[str]) -> str | None:
+    """The code of ``python -c'…'``. Arguments after a script file or ``-m``
+    belong to the script, so they are not read."""
+    args = iter(tokens[1:])
+    for token in args:
+        if m := _PY_ATTACHED_C.fullmatch(token):
+            return m[1]
+        if token in ("-W", "-X"):
+            next(args, None)
+        elif token in ("-", "-m") or not token.startswith("-"):
+            break
+    return None
+
+
 def _detect_interpreter_oneliner(cmd: str, tokens: list[str]) -> str | None:
     """Flag ``python -c`` / ``node -e`` / ``perl -e`` one-liners whose inline
     body performs a delete or network operation (statically uninspectable)."""
     if cmd not in _INTERP_CMDS:
         return None
     body = None
-    for idx in range(1, len(tokens) - 1):
-        if tokens[idx] in ("-c", "-e"):
+    flags = ("-c", "-e", "-pe") if cmd in ("node", "nodejs") else ("-c", "-e")
+    for idx in range(1, len(tokens)):
+        if tokens[idx] in flags and idx + 1 < len(tokens):
             body = tokens[idx + 1]
             break
+    if body is None and _PYTHON_NAME.fullmatch(cmd):
+        body = _attached_code(tokens)
     if body is None:
         return None
     low = body.lower()
     if any(kw in low for kw in _CODE_DELETE_KW):
         return f"uninspectable: {cmd} inline code performs a delete"
-    if any(kw in low for kw in _CODE_NET_KW):
+    if any(kw in low for kw in _CODE_NET_KW) and not (
+        _PYTHON_NAME.fullmatch(cmd) and _only_url_parsing(body)
+    ):
         return f"uninspectable: {cmd} inline code performs network I/O"
     return None
+
+
+# What URL-parsing one-liners use. An allowlist: anything else stays blocked.
+_URL_BUILTINS = frozenset(
+    "print len str repr list dict sorted int bool tuple set enumerate zip range".split()
+)
+_URL_ATTRIBUTES = frozenset(
+    """parse quote quote_plus unquote unquote_plus urlparse urlsplit urlencode
+    urljoin parse_qs parse_qsl urlunparse urlunsplit urldefrag netloc scheme path
+    query fragment params hostname port username password geturl argv stdin stdout
+    read write strip split join items get keys values dumps loads load dump
+    format replace lower upper""".split()
+)
+
+
+def _only_url_parsing(body: str) -> bool:
+    """True if Python code imports ``urllib.parse`` (plus ``sys``/``json``) and
+    uses only the names and attributes listed above."""
+    try:
+        nodes = list(ast.walk(ast.parse(body)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    modules: set[str] = set()
+    imported: set[str] = set()
+    stored: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            modules.update(a.name for a in node.names)
+            imported.update(a.asname or a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "urllib":
+                modules.update(f"urllib.{a.name}" for a in node.names)
+            elif node.module == "urllib.parse":
+                modules.add(node.module)
+            else:
+                return False  # ``from sys import modules``
+            imported.update(a.asname or a.name for a in node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            stored.add(node.id)
+        elif type(node).__name__.startswith("Match"):
+            return False  # a pattern reads attributes without ``ast.Attribute``
+    names = _URL_BUILTINS | imported | (stored - set(dir(builtins)))
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id not in names or "__" in node.id:
+                return False
+        elif isinstance(node, ast.Attribute) and node.attr not in _URL_ATTRIBUTES:
+            return False
+    return "urllib.parse" in modules and modules <= {"urllib.parse", "sys", "json"}
 
 
 def _detect_redirect_writes(segment: str, repo_root: Path):
@@ -1219,7 +1429,7 @@ def _download_output_names(tokens: list[str]) -> list[str]:
     return names
 
 
-def _detect_download_execute(command: str, repo_root: Path) -> str | None:
+def _detect_download_execute(command: str, repo_root: Path, tokenize=_tokenize) -> str | None:
     """Flag "download a file, then run it" chains that pipe-to-shell misses:
     ``curl -o s.sh URL && ./s.sh`` or ``wget -O s URL; bash s``. The download
     and the execution live in separate segments, so this correlates across the
@@ -1227,7 +1437,7 @@ def _detect_download_execute(command: str, repo_root: Path) -> str | None:
     segments = _split_segments(command)
     downloaded: set[str] = set()
     for seg in segments:
-        toks = _tokenize(seg)
+        toks = tokenize(seg)
         if not toks or _basename_cmd(toks[0]) not in ("curl", "wget"):
             continue
         downloaded.update(_download_output_names(toks))
@@ -1238,7 +1448,7 @@ def _detect_download_execute(command: str, repo_root: Path) -> str | None:
     if not downloaded:
         return None
     for seg in segments:
-        toks = _tokenize(seg)
+        toks = tokenize(seg)
         if not toks:
             continue
         first = _basename_cmd(toks[0])
@@ -1309,13 +1519,16 @@ def _detect_persistence(cmd: str, tokens: list[str]) -> str | None:
 
 _PYTHON_NAME = re.compile(r"python(\d+(\.\d+)?)?|pythonw|py")
 
+# ``-c'code'`` with no space, which shlex reads as one token.
+_PY_ATTACHED_C = re.compile(r"-[bBdEhiIOPqsSuvx]*c(.+)", re.S)
+
 # PowerShell flags that take a value, so the value is not read as a script file.
 _PS_VALUE_FLAGS = {"-executionpolicy", "-ep", "-windowstyle", "-w", "-version"}
 
 # Flags that mean the code is not read from stdin. Case matters (``python -E``).
 _INLINE_CODE_FLAGS = {
     "python": ("-c", "-m"),
-    "node": ("-e", "--eval", "-p", "--print"),
+    "node": ("-e", "--eval", "-p", "--print", "-pe"),
 }
 
 
@@ -1333,11 +1546,13 @@ def _interpreter_kind(cmd: str) -> str | None:
 
 def _flag_body(kind: str, tokens: list[str]) -> tuple[str, str] | None:
     """Return ``(form, body)`` for code passed as a command-line argument."""
+    if kind == "python" and (code := _attached_code(tokens)) is not None:
+        return "-c", code
     for i in range(1, len(tokens) - 1):
         token, low = tokens[i], tokens[i].lower()
         if kind in ("posix", "python") and re.fullmatch(r"-[A-Za-z]*c", token):
             return "-c", tokens[i + 1]
-        if kind == "node" and low in ("-e", "--eval", "-p", "--print"):
+        if kind == "node" and low in _INLINE_CODE_FLAGS["node"]:
             return "-e", tokens[i + 1]
         if kind == "powershell" and len(low) > 1 and "-command".startswith(low):
             body = " ".join(tokens[i + 1 :])
@@ -1347,11 +1562,39 @@ def _flag_body(kind: str, tokens: list[str]) -> tuple[str, str] | None:
     return None
 
 
+# Common long flags that never take a value.
+_LONG_SWITCHES = {
+    "--posix",
+    "--norc",
+    "--noprofile",
+    "--login",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--no-warnings",
+    "--trace-warnings",
+}
+
+
 def _reads_stdin(kind: str, tokens: list[str]) -> bool:
     """True if this interpreter call takes its code from standard input."""
     args = iter(tokens[1:])
+    after_long_flag = ""
     for token in args:
         low = token.lower()
+        # An unknown long flag may take the next word as its value, unless that
+        # word looks like a script (``--norc script.sh``, ``--norc bin/www``).
+        maybe_value, after_long_flag = (
+            after_long_flag in ("--rcfile", "--init-file")
+            or bool(after_long_flag)
+            and not re.search(r"/|\.(sh|bash|py|pyw|[cm]?js|ts|ps1)$", low),
+            low
+            if len(token) > 2
+            and token.startswith("--")
+            and "=" not in token
+            and low not in _LONG_SWITCHES
+            else "",
+        )
         if token == "-" or (kind == "posix" and token == "-s"):
             return True
         if token.startswith("#"):
@@ -1377,9 +1620,19 @@ def _reads_stdin(kind: str, tokens: list[str]) -> bool:
             kind == "powershell" and low == "-file"
         ):
             return False
-        elif not token.startswith(("-", "+")):
+        elif not token.startswith(("-", "+")) and not maybe_value:
             return False  # a script file
     return True
+
+
+def _passes_stdin(stage: str) -> bool:
+    """True for a middle pipeline stage that hands its input on: ``tee``, or
+    ``cat`` with no file."""
+    tokens = _tokenize(stage)
+    name = _basename_cmd(tokens[0]) if tokens else ""
+    if "<<" in stage:
+        return False
+    return name == "tee" or (name == "cat" and all(t.startswith("-") for t in tokens[1:]))
 
 
 def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
@@ -1392,12 +1645,27 @@ def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
     # command lines are read below.
     edits = []
     for k, (op_start, op_end, body_start, end, _) in enumerate(heredocs):
-        edits += [(op_start, op_end, f"<<\x00{k} "), (body_start, end, "")]
+        edits.append((op_start, op_end, f" <<\x00{k} "))  # "bash<<EOF" has no space
+        if end is not None:
+            edits.append((body_start, end, ""))
     outer = command
     for start, end, text in sorted(edits, reverse=True):
         outer = outer[:start] + text + outer[end:]
 
     found: list[tuple[str, str, str, str]] = []
+    open_taken = False
+
+    def take(number: str) -> None:
+        nonlocal open_taken
+        *_, end, body = heredocs[int(number)]
+        # The first body with no terminator already holds the later ones, and
+        # reading each of them again grows exponentially.
+        if end is None:
+            if open_taken:
+                return
+            open_taken = True
+        found.append((kind, cmd, "heredoc", body))
+
     for statement in _split_segments(outer, pipes=False):
         stages = _split_on_pipe(statement)
         for k, stage in enumerate(stages):
@@ -1417,20 +1685,23 @@ def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
             ids = re.findall(r"<<\x00(\d+)", stage)
             here_string = re.search(r"<<<\s*(.*)", stage, re.S)
             if ids:
-                found.append((kind, cmd, "heredoc", heredocs[int(ids[-1])][4]))
+                take(ids[-1])
             elif here_string:
-                words = _tokenize(here_string[1])
+                words = _words(here_string[1])  # the code itself, not a command
                 if words:
                     found.append((kind, cmd, "stdin", words[0]))
             elif k > 0:
-                source = _tokenize(stages[k - 1])
+                j = k - 1
+                while j > 0 and _passes_stdin(stages[j]):
+                    j -= 1
+                source = _tokenize(stages[j])
                 name = _basename_cmd(source[0]) if source else ""
-                fed = re.findall(r"<<\x00(\d+)", stages[k - 1])
+                fed = re.findall(r"<<\x00(\d+)", stages[j])
                 if name in ("echo", "printf", "write-output"):
                     words = [w for w in source[1:] if w not in ("-e", "-n", "-E")]
                     found.append((kind, cmd, "stdin", " ".join(words)))
                 elif name in ("cat", "tee") and fed:
-                    found.append((kind, cmd, "heredoc", heredocs[int(fed[-1])][4]))
+                    take(fed[-1])
     return found
 
 
@@ -1498,11 +1769,17 @@ def _py_text(node) -> str | None:
     return None
 
 
+# ``$(...)`` (nested up to three deep), ``${VAR}`` and ``$VAR``.
+_SHELL_EXPANSION = re.compile(
+    r"\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|\$\{[^}\n]*\}|\$\w+"
+)
+
+
 def _analyze_python(body: str, repo_root: Path, add, depth: int) -> None:
     """Parse (never run) Python source and flag dangerous calls."""
     # An unquoted heredoc may hold ``$VAR``, which the shell replaces before
     # Python sees it, so a second try stands ``_`` in for each one.
-    for source in (body, re.sub(r"\$\{[^}\n]*\}|\$\w+", "_", body)):
+    for source in (body, _SHELL_EXPANSION.sub("_", body)):
         try:
             nodes = list(ast.walk(ast.parse(source)))
             break
@@ -1512,6 +1789,9 @@ def _analyze_python(body: str, repo_root: Path, add, depth: int) -> None:
             add("uninspectable", "uninspectable: python code is too deeply nested")
             return
     else:
+        # Python would not run this as written, but the shell may rewrite it.
+        if "$(" in body:
+            add("uninspectable", "uninspectable: python code is built by $(...)")
         return
 
     aliases: dict[str, str] = {}
@@ -1586,6 +1866,60 @@ _JS_FS_ALIAS = re.compile(
 )
 
 
+# The name bound to the ``child_process`` module.
+_JS_CP_ALIAS = re.compile(
+    r"""(?<![\w$])([\w$]+)\s*(?::\s*[\w$.]+\s*)?"""  # a TypeScript annotation
+    r"""(?:=\s*(?:await\s+)?(?:require|import)\s*\(|from)\s*"""
+    r"""['"](?:node:)?child_process['"]"""
+)
+
+# The parameter of ``import('child_process').then(m => ...)``.
+_JS_CP_THEN = re.compile(
+    r"""child_process['"]\s*\)\s*\.then\s*\(\s*(?:async\s+)?(?:function\s*)?\(?\s*([\w$]+)"""
+)
+
+# The identifier a method is called on. The lookbehind keeps it linear.
+_JS_RECEIVER = re.compile(r"(?<![\w$])([\w$]+)(?:\s*\.\s*default)?\s*\.\s*$")
+
+
+# The ways of naming ``child_process`` that are understood. Each one matches a
+# single quoted mention of the module.
+_JS_CP = r"""\(\s*['"](?:node:)?child_process['"]\s*\)"""
+_JS_CP_FORMS = tuple(
+    re.compile(form, re.M)
+    for form in (
+        # const cp = require(...), const { exec } = await import(...)
+        r"(?<![\w$])(?:const|let|var)\s+(?:[\w$]+(?:\s*:\s*[\w$.]+)?|\{[^}=]*\})"
+        r"\s*=\s*(?:await\s+)?(?:require|import)\s*" + _JS_CP + r"(?!\s*\.)",
+        # import * as cp from '...'
+        r"""(?<![\w$.])import\s+[\w$*{}, \t]+\s+from\s+['"](?:node:)?child_process['"]""",
+        # require('...').execSync(...)
+        r"(?<![\w$.:])(?<!: )require\s*" + _JS_CP + r"\s*\.\s*(?!default\b)[\w$]+\s*\(",
+        # a bare require statement
+        r"(?:^|[;{}])\s*require\s*" + _JS_CP + r"(?=\s*(?:;|$))",
+        # import('...').then(m => ...)
+        r"(?<![\w$.])import\s*" + _JS_CP + r"\s*\.then\s*\(\s*(?:async\s+)?"
+        r"(?:function\s*\(|\(?\s*[\w$]+\s*\)?\s*=>)",
+    )
+)
+
+
+def _js_cp_is_traceable(body: str, names: set[str]) -> bool:
+    """True if every mention of ``child_process`` is understood and no name
+    bound to it is handed on, so another receiver cannot be the module."""
+    mentions = re.findall(r"""['"`](?:node:)?child_process['"`]""", body)
+    if len(mentions) != sum(len(form.findall(body)) for form in _JS_CP_FORMS):
+        return False
+    alias = "|".join(map(re.escape, names))
+    handed_on = (
+        rf"(?:[=:]\s*(?:await\s+)?|[(,\[]\s*)(?<![\w$])(?:{alias})(?![\w$])"
+        r"(?!\s*[.(=])(?!\s*\)\s*=>)"
+    )
+    # The module name itself ("node:child_process") is not a use of a name.
+    code = re.sub(r"""(['"])(?:node:)?child_process\1""", "''", body)
+    return not re.search(handed_on, code)
+
+
 def _js_call_args(body: str, start: int) -> str:
     """The text from ``start`` up to the parenthesis that closes the call."""
     depth = 1
@@ -1599,9 +1933,17 @@ def _js_call_args(body: str, start: int) -> str:
 def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
     """Flag dangerous calls in JavaScript source (pattern match, not a parser)."""
     if "child_process" in body:
+        cp_names = {"child_process", "childProcess", "cp", *_JS_CP_ALIAS.findall(body)}
+        cp_names.update(_JS_CP_THEN.findall(body))
+        traceable = _js_cp_is_traceable(body, cp_names)
         for m in _JS_EXEC.finditer(body):
             if re.search(r"/[a-z]*\.$", body[: m.start()]):
                 continue  # RegExp.exec, as in /a/g.exec(...)
+            # ``exec`` is a common method name (db.exec), unlike ``execSync``.
+            if traceable and re.match(r"exec\s*\(", m[0]):
+                receiver = _JS_RECEIVER.search(body[: m.start()])
+                if receiver and receiver[1] not in cp_names:
+                    continue
             command = m[1][1:-1]
             if m[2] is not None:
                 extra = [a[1:-1] for a in re.findall(_JS_STRING, m[2])]
@@ -1616,7 +1958,7 @@ def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
         for m in _JS_UNLINK.finditer(body):
             # ``unlink`` is a common method name, so it must be on ``fs``;
             # ``unlinkSync`` is specific enough on its own.
-            receiver = re.search(r"([\w$]+)\s*\.\s*$", body[: m.start()])
+            receiver = _JS_RECEIVER.search(body[: m.start()])
             if m[1] == "unlink" and receiver and receiver[1] not in names:
                 continue
             path = m[2][1:-1] if m[2] and "${" not in m[2] else None
@@ -1632,7 +1974,7 @@ def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
 _PS_HERE_PIPE = re.compile(
     # No body line may start with the terminator, so a match cannot run over
     # one here-string into the next.
-    r"""@(['"])[ \t]*\n((?:(?!\1@)[^\n]*\n)*)\1@[ \t]*\|\s*([^\n|;]+)"""
+    r"""@(['"])[ \t]*\n((?:(?!\1@)[^\n]*\n)*)\1@[ \t]*\|\s*(?:[&.][ \t]*(?=[\w'"]))?([^\n|;]+)"""
 )
 
 
@@ -1676,25 +2018,26 @@ def _classify_bash(command: str, repo_root: Path):
 
 def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
     """Classify one command string (recursing into command substitutions)."""
-    r = _detect_pipe_to_shell(command)
+    tokenize = _tokenizer(command)
+    r = _detect_pipe_to_shell(command, tokenize)
     if r:
         add("pipe-to-shell", r)
 
-    r = _detect_obfuscated_eval(command)
+    r = _detect_obfuscated_eval(command, tokenize)
     if r:
         add("obfuscated-eval", r)
 
-    r = _detect_download_execute(command, repo_root)
+    r = _detect_download_execute(command, repo_root, tokenize)
     if r:
         add("download-execute", r)
 
-    r = _detect_piped_mass_delete(command)
+    r = _detect_piped_mass_delete(command, tokenize)
     if r:
         add("mass-delete", r)
 
     literal_heredoc = _is_literal_heredoc(command)
     for segment in _split_segments(command):
-        tokens = _tokenize(segment)
+        tokens = tokenize(segment)
         if not tokens:
             continue
         cmd = _basename_cmd(tokens[0])
@@ -1760,7 +2103,8 @@ def _process_command(command: str, repo_root: Path, add, depth: int) -> None:
         for tag, reason in _detect_redirect_writes(segment, repo_root):
             add(tag, reason)
 
-        for tok in tokens:
+        for tok in _words(segment):  # prefixes too: KEY=server.pem
+            tok = tok.strip("(){}")
             if _matches_secret(tok):
                 add("read-secret", f"read-secret: references secret file {tok.lstrip('@')}")
                 break

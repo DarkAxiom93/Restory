@@ -28,18 +28,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A single-file `os.remove` / `os.unlink` / `fs.unlinkSync` of a literal path
   inside the repo is allowed, except in `-c` / `-e` code, which stays blocked.
 
+- **A prefix no longer hides a command:** `VAR=x`, `time`, `!`, `if`, `elif`,
+  `while`, `until`, `env`, `sudo`, `nohup`, `command` and `exec`, with their
+  flags (`FOO=1 rm -rf x`, `sudo rm -rf ~`).
+- **More interpreter shapes are inspected:** `bash<<EOF` with no space,
+  delimiters with a dash, a value after an unknown
+  long flag (`bash --rcfile x`), a heredoc with no end line, `tee` / `cat` in the
+  middle of a pipeline, `node -pe`, `python -c'…'`, `$(…)` inside a Python
+  heredoc, and a PowerShell here-string piped to `& python`.
+- **`do`, `then` and `else` no longer hide a command** (`then rm -rf x`).
+- **Only real IP addresses and `localhost` count as local.** `10.evil.com` is now
+  external, and `curl --url=…` is checked.
+- **The hook blocks an empty payload or JSON that is not an object.**
+- **The hook has a time budget.** Classification runs in a child process; if it
+  takes more than 2 seconds, startup included, the call is blocked with
+  `restory internal error: timeout`. This adds a process start to every call.
+- Fewer false positives: `db.exec(…)` in Node code that uses `child_process`, and
+  `python -c` code that only uses `urllib.parse`.
+- Node analysis of a very long identifier is no longer quadratic.
+
 ### Known limitations
 
 - Interpreter code is still not caught when it comes from a file or the network
-  (`python script.py`, `curl … | python`, `< file`) or goes through a wrapper
-  (`env`, `sudo`, `timeout`, `xargs`, `docker exec`, `ssh`, `uv run`).
-- Also not caught: `do rm -rf x` / `then rm -rf x` on one line,
+  (`python script.py`, `curl … | python`, `< file`).
+- Commands run through `xargs`, `ssh`, `docker exec`, `timeout`, `nice`, `doas`,
+  `uv run` and other wrappers are not followed.
+- Also not caught: an interpreter whose unknown short flag takes a value,
   `pwsh -EncodedCommand`, PowerShell code passed without `-Command`, `perl` /
   `ruby` beyond a keyword check, `rmdir /s` / `del /s`, and `requests.get` with a
-  secret in the URL. Hosts starting with `10.` are treated as local.
+  secret in the URL.
 - Python and Node: variables, `getattr` / `exec`, `Path.unlink`, `os.rmdir`,
-  `socket`, `httpx`, `axios`, `http.request`, aliased JavaScript imports and file
-  writes are not followed. Node is matched by pattern, so code inside a comment
+  `socket`, `httpx`, `axios`, `http.request`, aliased JavaScript imports (including
+  `child_process` passed to a second name and then `.exec`) and file writes are
+  not followed. Node is matched by pattern, so code inside a comment
   can be flagged.
 - PowerShell commands inside `if` / `foreach` blocks, assignments
   (`$x = git reset --hard`), `.Delete()` calls and `Set-Content` outside the

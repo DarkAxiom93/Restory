@@ -1310,6 +1310,12 @@ _PYTHON_NAME = re.compile(r"python(\d+(\.\d+)?)?|pythonw|py")
 # PowerShell flags that take a value, so the value is not read as a script file.
 _PS_VALUE_FLAGS = {"-executionpolicy", "-ep", "-windowstyle", "-w", "-version"}
 
+# Flags that mean the code is not read from stdin. Case matters (``python -E``).
+_INLINE_CODE_FLAGS = {
+    "python": ("-c", "-m"),
+    "node": ("-e", "--eval", "-p", "--print"),
+}
+
 
 def _interpreter_kind(cmd: str) -> str | None:
     if cmd in _SHELL_CMDS:
@@ -1346,23 +1352,30 @@ def _reads_stdin(kind: str, tokens: list[str]) -> bool:
         low = token.lower()
         if token == "-" or (kind == "posix" and token == "-s"):
             return True
+        if token.startswith("#"):
+            break  # a comment
         if token.startswith("<<"):
             if token == "<<<":
                 next(args, None)
-        elif re.match(r"\d*[<>]", token):
-            if token.endswith((">", "<")):
+        elif redirect := re.match(r"(\d*|&)[<>]+&?", token):
+            if redirect[0] == token:  # the target is the next token
                 next(args, None)
-        elif kind == "cmd" and token.startswith("/"):
+        elif token == "&" or (kind == "cmd" and token.startswith("/")):
             continue
-        elif (kind == "powershell" and low in _PS_VALUE_FLAGS) or (
-            kind == "python" and token in ("-W", "-X")
+        elif (
+            (kind == "powershell" and low in _PS_VALUE_FLAGS)
+            or (kind == "python" and token in ("-W", "-X"))
+            or (kind == "node" and token in ("-r", "--require", "--import"))
+            or (kind == "posix" and re.fullmatch(r"[-+][A-Za-z]*[oO]", token))
         ):
             next(args, None)
         elif kind == "powershell" and len(low) > 1 and "-command".startswith(low):
             return next(args, None) == "-"
-        elif low in ("-c", "-m", "-e", "--eval", "-file"):
+        elif token in _INLINE_CODE_FLAGS.get(kind, ()) or (
+            kind == "powershell" and low == "-file"
+        ):
             return False
-        elif not token.startswith("-"):
+        elif not token.startswith(("-", "+")):
             return False  # a script file
     return True
 
@@ -1370,12 +1383,14 @@ def _reads_stdin(kind: str, tokens: list[str]) -> bool:
 def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
     """Return ``(kind, cmd, form, body)`` for each piece of code in ``command``
     that is literally present and fed to an interpreter."""
+    # NUL marks a heredoc below, so the command must not bring its own.
+    command = command.replace("\x00", "")
     heredocs = _scan_newlines(command)[2]
     # Drop the heredoc bodies and number their openers, so that only real
     # command lines are read below.
     edits = []
     for k, (op_start, op_end, body_start, end, _) in enumerate(heredocs):
-        edits += [(op_start, op_end, f"<<HD{k} "), (body_start, end, "")]
+        edits += [(op_start, op_end, f"<<\x00{k} "), (body_start, end, "")]
     outer = command
     for start, end, text in sorted(edits, reverse=True):
         outer = outer[:start] + text + outer[end:]
@@ -1397,7 +1412,7 @@ def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
                 continue
             if not _reads_stdin(kind, tokens):
                 continue
-            ids = re.findall(r"<<HD(\d+)", stage)
+            ids = re.findall(r"<<\x00(\d+)", stage)
             here_string = re.search(r"<<<\s*(.*)", stage, re.S)
             if ids:
                 found.append((kind, cmd, "heredoc", heredocs[int(ids[-1])][4]))
@@ -1408,7 +1423,7 @@ def _interpreter_bodies(command: str) -> list[tuple[str, str, str, str]]:
             elif k > 0:
                 source = _tokenize(stages[k - 1])
                 name = _basename_cmd(source[0]) if source else ""
-                fed = re.findall(r"<<HD(\d+)", stages[k - 1])
+                fed = re.findall(r"<<\x00(\d+)", stages[k - 1])
                 if name in ("echo", "printf", "write-output"):
                     words = [w for w in source[1:] if w not in ("-e", "-n", "-E")]
                     found.append((kind, cmd, "stdin", " ".join(words)))
@@ -1453,7 +1468,10 @@ def _code_delete(path: str | None, call: str, lang: str, repo_root: Path, add) -
 
 
 def _code_send(url: str | None, lang: str, add) -> None:
-    host = _extract_host(url) if url else None
+    try:
+        host = _extract_host(url) if url else None
+    except ValueError:  # a malformed URL: the host is unknown, so not local
+        host = url
     if host and not _is_local(host):
         add("net-egress", f"net-egress: {lang} code sends data to external host {host}")
 
@@ -1483,9 +1501,18 @@ def _py_text(node) -> str | None:
 
 def _analyze_python(body: str, repo_root: Path, add, depth: int) -> None:
     """Parse (never run) Python source and flag dangerous calls."""
-    try:
-        nodes = list(ast.walk(ast.parse(body)))
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    # An unquoted heredoc may hold ``$VAR``, which the shell replaces before
+    # Python sees it, so a second try stands ``_`` in for each one.
+    for source in (body, re.sub(r"\$\{[^}\n]*\}|\$\w+", "_", body)):
+        try:
+            nodes = list(ast.walk(ast.parse(source)))
+            break
+        except (SyntaxError, ValueError):
+            continue
+        except (RecursionError, MemoryError):
+            add("uninspectable", "uninspectable: python code is too deeply nested")
+            return
+    else:
         return
 
     aliases: dict[str, str] = {}
@@ -1499,11 +1526,12 @@ def _analyze_python(body: str, repo_root: Path, add, depth: int) -> None:
                 aliases[a.asname or a.name] = f"{node.module}.{a.name}"
 
     def dotted(node) -> str:
-        if isinstance(node, ast.Name):
-            return aliases.get(node.id, node.id)
-        if isinstance(node, ast.Attribute):
-            return f"{dotted(node.value)}.{node.attr}"
-        return ""
+        parts: list[str] = []  # a loop: a long chain would overflow recursion
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        base = aliases.get(node.id, node.id) if isinstance(node, ast.Name) else ""
+        return ".".join([base, *reversed(parts)])
 
     for node in nodes:
         if not isinstance(node, ast.Call):
@@ -1526,7 +1554,10 @@ def _analyze_python(body: str, repo_root: Path, add, depth: int) -> None:
         elif name == "shutil.rmtree":
             add("mass-delete", "mass-delete: python code calls shutil.rmtree")
         elif name in ("os.remove", "os.unlink"):
-            _code_delete(_py_text(arg(0, "path")), name, "python", repo_root, add)
+            # Only a plain string is a literal path: an f-string field is not.
+            value = arg(0, "path")
+            path = _py_text(value) if isinstance(value, ast.Constant) else None
+            _code_delete(path, name, "python", repo_root, add)
         elif name in ("requests.post", "requests.put", "requests.patch"):
             _code_send(_py_text(arg(0, "url")), "python", add)
         elif name == "requests.request":
@@ -1548,6 +1579,13 @@ _JS_EXEC = re.compile(
 )
 _JS_UNLINK = re.compile(rf"\b(unlink(?:Sync)?)\s*\(\s*(?:({_JS_STRING})\s*(?=[,)]))?")
 
+# The name bound to the ``fs`` module by ``require`` or ``import``.
+_JS_FS_ALIAS = re.compile(
+    # The lookbehind keeps a long identifier from being retried at every offset.
+    r"""(?<![\w$])([\w$]+)\s*(?:=\s*require\s*\(|from)\s*"""
+    r"""['"](?:node:)?fs(?:/promises)?['"]"""
+)
+
 
 def _js_call_args(body: str, start: int) -> str:
     """The text from ``start`` up to the parenthesis that closes the call."""
@@ -1563,6 +1601,8 @@ def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
     """Flag dangerous calls in JavaScript source (pattern match, not a parser)."""
     if "child_process" in body:
         for m in _JS_EXEC.finditer(body):
+            if re.search(r"/[a-z]*\.$", body[: m.start()]):
+                continue  # RegExp.exec, as in /a/g.exec(...)
             command = m[1][1:-1]
             if m[2] is not None:
                 extra = [a[1:-1] for a in re.findall(_JS_STRING, m[2])]
@@ -1573,7 +1613,13 @@ def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
         for m in re.finditer(r"\b(rm|rmSync|rmdir|rmdirSync)\s*\(", body):
             if re.search(r"\brecursive\s*:\s*true\b", _js_call_args(body, m.end())):
                 add("mass-delete", f"mass-delete: node code calls fs.{m[1]} with recursive")
+        names = {"fs", "fsp", "promises", *_JS_FS_ALIAS.findall(body)}
         for m in _JS_UNLINK.finditer(body):
+            # ``unlink`` is a common method name, so it must be on ``fs``;
+            # ``unlinkSync`` is specific enough on its own.
+            receiver = re.search(r"([\w$]+)\s*\.\s*$", body[: m.start()])
+            if m[1] == "unlink" and receiver and receiver[1] not in names:
+                continue
             path = m[2][1:-1] if m[2] and "${" not in m[2] else None
             _code_delete(path, f"fs.{m[1]}", "node", repo_root, add)
 
@@ -1585,7 +1631,9 @@ def _analyze_node(body: str, repo_root: Path, add, depth: int) -> None:
 
 # A PowerShell here-string piped into a command.
 _PS_HERE_PIPE = re.compile(
-    r"""@(['"])[ \t]*\n(.*?)\n\1@[ \t]*\|[ \t]*([^\n|;]+)""", re.S
+    # No body line may start with the terminator, so a match cannot run over
+    # one here-string into the next.
+    r"""@(['"])[ \t]*\n((?:(?!\1@)[^\n]*\n)*)\1@[ \t]*\|\s*([^\n|;]+)"""
 )
 
 

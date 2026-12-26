@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -1303,3 +1304,78 @@ def test_harmless_interpreter_input_is_safe(command, tmp_path):
     result = bash(command, repo_root=tmp_path)
     assert result.tags == []
     assert result.danger is False
+
+
+@pytest.mark.parametrize(
+    "command, tag",
+    [
+        # A malformed URL must not crash the classifier.
+        (
+            "rm -rf ~; python -c \"import requests; requests.post('http://[x')\"",
+            "mass-delete",
+        ),
+        # -e / -E are ordinary shell and Python flags.
+        ("bash -e <<'EOF'\ngit reset --hard\nEOF", "git-destructive"),
+        ("python -E <<'EOF'\nimport shutil\nshutil.rmtree('/')\nEOF", "mass-delete"),
+        # A flag's value, a comment or a redirect is not a script file.
+        ("bash -o errexit <<'EOF'\ngit reset --hard\nEOF", "git-destructive"),
+        ("bash -euo pipefail <<'EOF'\ngit reset --hard\nEOF", "git-destructive"),
+        ("bash <<'EOF' # apply\ngit reset --hard\nEOF", "git-destructive"),
+        ("bash <<'EOF' &>log.txt\ngit reset --hard\nEOF", "git-destructive"),
+        ("bash <<'EOF' &\ngit reset --hard\nEOF", "git-destructive"),
+        # An f-string with a field is not a literal path.
+        ("python <<'EOF'\nimport os\nos.remove(f'{d}')\nEOF", "uninspectable"),
+        ("node <<'EOF'\nconst f = require('fs'); f.unlink(p)\nEOF", "uninspectable"),
+    ],
+)
+def test_interpreter_review_bypasses(command, tag, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert tag in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$a = @'\nhi\n'@\n@'\nimport shutil\nshutil.rmtree('x')\n'@ | python -",
+        "@'\nimport shutil\nshutil.rmtree('x')\n'@ |\n  python -",
+    ],
+)
+def test_powershell_here_string_review_bypasses(command, tmp_path):
+    assert "mass-delete" in ps(command, tmp_path).tags
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "node <<'EOF'\nconst fs = require('fs'); emitter.unlink(x)\nEOF",
+        "node <<'EOF'\nrequire('child_process'); /a/g.exec('git reset --hard')\nEOF",
+    ],
+)
+def test_interpreter_review_false_positives(command, tmp_path):
+    assert bash(command, repo_root=tmp_path).tags == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Text that looks like the internal heredoc marker must not crash.
+        "rm -rf ~; bash <<HD5",
+        "rm -rf ~; bash '<<HD0'",
+        # A very deep attribute chain must not overflow the stack.
+        "python <<'EOF'\nimport shutil\na" + ".b" * 2000 + "()\n"
+        "shutil.rmtree('x')\nEOF",
+        # The shell expands an unquoted heredoc before Python sees it.
+        "python <<EOF\nimport shutil\nx = $N\nshutil.rmtree('x')\nEOF",
+    ],
+)
+def test_interpreter_input_cannot_disable_the_classifier(command, tmp_path):
+    assert "mass-delete" in bash(command, repo_root=tmp_path).tags
+
+
+def test_node_analysis_is_not_quadratic(tmp_path):
+    start = time.perf_counter()
+    classify_mod._analyze_node(
+        "require('fs'); " + "a" * 40_000, tmp_path, lambda *_: None, 0
+    )
+    assert time.perf_counter() - start < 1.0

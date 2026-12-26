@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Run `restory init --agent claude` again and start a new session:** it adds
   `PowerShell` to an existing hook matcher. Block reasons show paths with `/`.
 
+### Fixed
+
+- **A command on a new line is now classified.** `echo hi` followed by
+  `rm -rf build` on the next line used to pass. Newlines inside quotes, `$(...)`,
+  backticks and heredoc bodies do not split, and backslash-newline joins lines.
+  Multi-line scripts that passed before can now be blocked.
+
 ### Known limitations
 
 - PowerShell commands inside `if` / `foreach` blocks, assignments

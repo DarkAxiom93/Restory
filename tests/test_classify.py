@@ -1157,3 +1157,52 @@ def test_heredoc_lookalikes_stay_flagged(command, tmp_path):
 )
 def test_interpreter_heredoc_behavior_is_unchanged(command, tags, tmp_path):
     assert bash(command, repo_root=tmp_path).tags == tags
+
+
+# --------------------------------------------------------------------------- #
+# A bare newline separates commands
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "command, tag",
+    [
+        ("echo hi\nrm -rf build", "mass-delete"),
+        ("echo hi\r\nrm -rf build", "mass-delete"),
+        # A quote in a comment, or an escaped one, opens nothing.
+        ("# don't\nrm -rf build", "mass-delete"),
+        ("echo don\\'t\nrm -rf build", "mass-delete"),
+        # The quote state starts over after a heredoc.
+        ("cat > n <<'EOF'\ndon't\nEOF\nrm -rf build", "mass-delete"),
+        # "<<" with no matching terminator line is not a heredoc.
+        ("echo $((1<<2))\nrm -rf build", "mass-delete"),
+        # An unterminated quote fails closed.
+        ('echo "abc\nrm -rf build', "mass-delete"),
+        ("for f in a; do\nrm -rf build\ndone", "mass-delete"),
+        ("bash -c 'echo hi\ngit reset --hard'", "git-destructive"),
+        # A backslash-newline joins the two lines.
+        ("rm \\\n-rf build", "mass-delete"),
+        ("git reset \\\n--hard", "git-destructive"),
+    ],
+)
+def test_newline_separates_commands(command, tag, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert tag in result.tags
+    assert result.danger is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > n.md <<'EOF'\nrm -rf ~\nEOF",
+        'git log --grep "a\nrm -rf build"',
+        "x=$(\n date\n)",
+        'git commit -m "$(cat <<\'EOF\'\nsay "hi\nrm -rf build\nEOF\n)"',
+        "npm test \\\n  --silent",
+        "echo hi # note\nls",
+    ],
+)
+def test_newline_inside_one_command_is_safe(command, tmp_path):
+    result = bash(command, repo_root=tmp_path)
+    assert result.tags == []
+    assert result.danger is False

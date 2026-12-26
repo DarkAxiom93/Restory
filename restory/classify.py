@@ -253,8 +253,101 @@ _TAG_PRIORITY = (
 # --------------------------------------------------------------------------- #
 
 
+# A heredoc opener. A delimiter starts with a letter or "_", so ``1<<2`` is not one.
+_HEREDOC_OPEN = re.compile(r"""<<(-?)[ \t]*\\?(['"]?)([A-Za-z_]\w*)\2""")
+
+
+def _heredoc_end(command: str, start: int, delimiter: str, dash: str) -> int | None:
+    """Index just past the terminator line of a heredoc body starting at
+    ``start``, or ``None`` when no line matches ``delimiter``."""
+    while start <= len(command):
+        end = command.find("\n", start)
+        end = len(command) if end < 0 else end
+        line = command[start:end].rstrip("\r")
+        if (line.lstrip("\t") if dash else line) == delimiter:
+            return end
+        start = end + 1
+    return None
+
+
+def _scan_newlines(command: str) -> tuple[set[int], set[int]]:
+    """Return ``(separators, continuations)`` as indexes into ``command``.
+
+    A separator is a newline that ends a command: not inside quotes, ``$(...)``,
+    backticks or a heredoc body. A continuation is the backslash of a
+    backslash-newline, which joins two lines. If a quote or substitution is
+    never closed, every newline is a separator (fail closed).
+    """
+    separators: set[int] = set()
+    continuations: set[int] = set()
+    stack: list[str] = []  # open contexts: ' " ` or ( for $( and its parens
+    heredocs: list[tuple[str, str]] = []  # (delimiter, dash) awaiting a body
+    i = 0
+    n = len(command)
+    while i < n:
+        c = command[i]
+        top = stack[-1] if stack else ""
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            if command[i + 1 : i + 2] == "\n":
+                continuations.add(i)
+            i += 2
+            continue
+        elif command.startswith("$(", i):
+            stack.append("(")
+            i += 2
+            continue
+        elif c == "`":
+            if top == "`":
+                stack.pop()
+            else:
+                stack.append("`")
+        elif top == '"':
+            if c == '"':
+                stack.pop()
+        elif c in "'\"":
+            stack.append(c)
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;|&()"):
+            end = command.find("\n", i)
+            i = n if end < 0 else end  # a quote in a comment opens nothing
+            continue
+        elif c in "()" and top == "(":
+            if c == "(":
+                stack.append("(")
+            else:
+                stack.pop()
+        elif command.startswith("<<<", i):
+            i += 3
+            continue
+        elif opener := _HEREDOC_OPEN.match(command, i):
+            heredocs.append((opener[3], opener[1]))
+            i = opener.end()
+            continue
+        elif c == "\n":
+            body_end = None
+            position = i + 1
+            for delimiter, dash in heredocs:
+                end = _heredoc_end(command, position, delimiter, dash)
+                if end is not None:
+                    body_end, position = end, end + 1
+            heredocs = []
+            if body_end is not None:
+                i = body_end  # the newline after the terminator is examined next
+                continue
+            if not stack:
+                separators.add(i)
+        i += 1
+    if stack:
+        separators = {k for k, ch in enumerate(command) if ch == "\n"}
+    return separators, continuations
+
+
 def _split_segments(command: str) -> list[str]:
-    """Split a shell command on ``;`` ``&&`` ``||`` ``|`` respecting quotes."""
+    """Split a shell command on ``;`` ``&&`` ``||`` ``|`` and newlines,
+    respecting quotes."""
+    separators, continuations = _scan_newlines(command)
     segments: list[str] = []
     buf = ""
     in_single = in_double = False
@@ -262,6 +355,15 @@ def _split_segments(command: str) -> list[str]:
     n = len(command)
     while i < n:
         c = command[i]
+        if i in continuations:
+            i += 2
+            continue
+        if i in separators:
+            segments.append(buf)
+            buf = ""
+            in_single = in_double = False
+            i += 1
+            continue
         if c == "'" and not in_double:
             in_single = not in_single
             buf += c

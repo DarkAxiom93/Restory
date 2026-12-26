@@ -110,6 +110,11 @@ Being honest, because security tools that overpromise get torn apart:
   - `pwsh -EncodedCommand`, PowerShell code passed without `-Command`, `perl` / `ruby` beyond a keyword check, and `rmdir /s` / `del /s`.
   - In Python and Node: values held in variables, `getattr` / `exec`, `Path.unlink`, `os.rmdir`, `socket`, `httpx`, `axios`, `http.request`, aliased JavaScript imports (including `child_process` passed to a second name and then `.exec`), and file writes. Node is matched by pattern, so code inside a comment can be flagged.
   - A GET request that carries a secret in its URL (`requests.get`).
+- **Known limitations of shell parsing and snapshots.**
+  - A command name built at runtime is not seen: `git $(echo reset) --hard`, `git reset --hard${x:-}`, `"$(echo rm|cat)" -rf ~`.
+  - Writes outside the repo through a variable are not detected (`S=/outside; cat > "$S/f"`).
+  - False blocks on `$(` or `>` inside a quoted heredoc, and on `$(...)` that contains `|` or `;` (for example `git commit -m "$(cat <<'EOF' ... EOF)"`). A fix is planned for 1.1.1.
+  - The `PostToolUse` snapshot has no time limit and can take long in big repos.
 - **Rollback has limits.** `undo` reverses Git-visible working-tree changes that restory snapshotted. It does **not** reverse: data already exfiltrated, a completed `git push` or API call, changes outside the worktree, system/package changes, or files excluded by `.gitignore` (a gitignored `.env` may not be in the snapshot). Undo is a recovery tool for workspace state, not a safety net for confidentiality or remote side effects.
 - It **doesn't trace every file the agent touches.** It classifies the intercepted tool calls (Bash/PowerShell/Write/Edit) — it doesn't do OS-level file-access tracing, and it doesn't currently intercept the agent's built-in `Read` tool. Concretely: an agent that reads a secret file via `Read` leaves no trace here, while the same read run as `cat` through Bash would be caught and classified.
 - It **doesn't replace your judgment.** It surfaces what the agent tried and lets you reverse workspace changes. You're still the human in the loop.

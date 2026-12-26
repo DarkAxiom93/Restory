@@ -117,6 +117,14 @@ hook matcher.
   text inside one is blocked even when it is only text. The same applies to a
   command with typographic quotes, a backtick before a space, or a line ending
   in a comma.
+- A command name built at runtime is not seen: `git $(echo reset) --hard`,
+  `git reset --hard${x:-}`, `"$(echo rm|cat)" -rf ~`.
+- Writes outside the repo through a variable are not detected
+  (`S=/outside; cat > "$S/f"`).
+- False blocks on `$(` or `>` inside a quoted heredoc, and on `$(...)` that
+  contains `|` or `;` (for example `git commit -m "$(cat <<'EOF' ... EOF)"`).
+  A fix is planned for 1.1.1.
+- The `PostToolUse` snapshot has no time limit and can take long in big repos.
 
 ## [1.0.7] - 2026-09-05
 

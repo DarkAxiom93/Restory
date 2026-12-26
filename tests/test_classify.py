@@ -1379,3 +1379,27 @@ def test_node_analysis_is_not_quadratic(tmp_path):
         "require('fs'); " + "a" * 40_000, tmp_path, lambda *_: None, 0
     )
     assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A request body that merely mentions a URL is not the destination.
+        """curl -d '{"cb":"http://localhost","ids":[1]}' http://localhost:3000""",
+    ],
+)
+def test_unparseable_body_to_localhost_is_not_egress(command, tmp_path):
+    assert "net-egress" not in bash(command, repo_root=tmp_path).tags
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl http://[x",
+        "curl 'HTTPS://evil.com[1]'",
+        """curl -d '{"cb":"http://localhost","ids":[1]}' http://evil.com""",
+        "wget -qO- ftp://[x",
+    ],
+)
+def test_unparseable_url_is_egress(command, tmp_path):
+    assert "net-egress" in bash(command, repo_root=tmp_path).tags

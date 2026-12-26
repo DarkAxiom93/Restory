@@ -769,8 +769,10 @@ def _matches_secret(token: str) -> bool:
 def _extract_host(token: str) -> str | None:
     """Extract a hostname from a URL or scp-style ``user@host:path`` token."""
     if "://" in token:
-        host = urlparse(token).hostname
-        return host
+        try:
+            return urlparse(token).hostname
+        except ValueError:  # a malformed URL: the host is unknown, so not local
+            return token
     # scp / rsync style: user@host:path or host:path
     if ":" in token and "/" not in token.split(":", 1)[0]:
         left = token.split(":", 1)[0]
@@ -1468,10 +1470,7 @@ def _code_delete(path: str | None, call: str, lang: str, repo_root: Path, add) -
 
 
 def _code_send(url: str | None, lang: str, add) -> None:
-    try:
-        host = _extract_host(url) if url else None
-    except ValueError:  # a malformed URL: the host is unknown, so not local
-        host = url
+    host = _extract_host(url) if url else None
     if host and not _is_local(host):
         add("net-egress", f"net-egress: {lang} code sends data to external host {host}")
 

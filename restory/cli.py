@@ -88,7 +88,7 @@ def init(
         raise typer.Exit(2)
 
     repo_root = find_repo_root()
-    hook_command = _restory_command("hook")
+    hook_command = _restory_command(f"hook --agent {adapter.key}")
     session_command = _restory_command("session-start")
 
     result = adapter.install(repo_root, hook_command, session_command)
@@ -114,7 +114,6 @@ def _init_all() -> None:
         raise typer.Exit(1)
 
     repo_root = find_repo_root()
-    hook_command = _restory_command("hook")
     session_command = _restory_command("session-start")
 
     typer.echo(
@@ -123,6 +122,7 @@ def _init_all() -> None:
     )
     present_keys = {a.key for a in present}
     for adapter in present:
+        hook_command = _restory_command(f"hook --agent {adapter.key}")
         result = adapter.install(repo_root, hook_command, session_command)
         if result.backup_path is not None:
             typer.echo(f"  Backed up existing settings to {result.backup_path}")
@@ -134,11 +134,17 @@ def _init_all() -> None:
 
 
 @app.command()
-def hook() -> None:
+def hook(
+    agent: str = typer.Option(
+        None,
+        "--agent",
+        help="Agent this hook was installed for; sets the error response format.",
+    ),
+) -> None:
     """Run the PreToolUse/PostToolUse hook (reads JSON on stdin)."""
     from . import hook as hook_mod
 
-    raise typer.Exit(hook_mod.main())
+    raise typer.Exit(hook_mod.main(agent))
 
 
 @app.command()

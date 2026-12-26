@@ -71,6 +71,16 @@ def _entry_has_command(entries: list, command: str) -> bool:
     )
 
 
+def _upgrade_command(handlers: list, command: str) -> None:
+    """Rewrite a hook installed without ``--agent`` to ``command``, in place."""
+    old, flag, _ = command.partition(" --agent ")
+    if not flag:
+        return
+    for handler in handlers:
+        if isinstance(handler, dict) and handler.get("command") == old:
+            handler["command"] = command
+
+
 def _matcher_covers(matcher: str | None, tool: str) -> bool:
     if matcher in (None, "", "*"):
         return True
@@ -142,6 +152,9 @@ def _install_settings_json(
     hooks = settings.setdefault("hooks", {})
     for event in tool_events:
         entries = hooks.setdefault(event, [])
+        for entry in entries:
+            if isinstance(entry, dict):
+                _upgrade_command(entry.get("hooks", []), hook_command)
         if not _entry_has_command(entries, hook_command):
             entries.append(_hook_block(hook_command, matcher=matcher))
         else:
@@ -191,6 +204,7 @@ def _install_cursor_hooks(
     def _ensure(event: str, command: str, *, matcher: str | None = None,
                 fail_closed: bool = False) -> None:
         entries = hooks.setdefault(event, [])
+        _upgrade_command(entries, command)
         if any(isinstance(e, dict) and e.get("command") == command for e in entries):
             return
         entry: dict = {"command": command}

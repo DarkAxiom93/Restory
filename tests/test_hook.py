@@ -5,9 +5,14 @@ from __future__ import annotations
 import io
 import json
 
-from restory import allowlist, snapshot, store
+import pytest
+from typer.testing import CliRunner
+
+from restory import adapters, allowlist, notify, snapshot, store
+from restory import cli as cli_mod
 from restory import classify as classify_mod
 from restory import hook as hook_mod
+from restory.cli import app
 from restory.config import find_repo_root
 
 
@@ -19,12 +24,12 @@ def _isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(home))
 
 
-def _run_hook(monkeypatch, payload: dict) -> dict:
+def _run_hook(monkeypatch, payload: dict, agent: str | None = None) -> dict:
     """Drive hook.main() with ``payload`` on stdin, return the decision dict."""
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     out = io.StringIO()
     monkeypatch.setattr("sys.stdout", out)
-    hook_mod.main()
+    hook_mod.main(agent)
     lines = [ln for ln in out.getvalue().splitlines() if ln.strip()]
     return json.loads(lines[-1])
 
@@ -128,3 +133,162 @@ def test_warn_downgrade_approves_but_records(monkeypatch, tmp_path):
     latest = events[0]
     assert latest["danger"] is False
     assert "write-outside-repo" in latest["tags"]
+
+
+# --------------------------------------------------------------------------- #
+# Fail closed: an error inside the hook must block, never allow
+# --------------------------------------------------------------------------- #
+
+
+def _bash(command: str, cwd) -> dict:
+    return {
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": str(cwd),
+        "hook_event_name": "PreToolUse",
+    }
+
+
+def _boom(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+INTERNAL_ERROR = "restory internal error: RuntimeError"
+
+
+def test_unparseable_url_is_blocked_as_net_egress(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    decision = _run_hook(monkeypatch, _bash("curl http://[x", tmp_path))
+    assert decision["decision"] == "block"
+    assert "net-egress" in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "target, name",
+    [
+        (hook_mod, "classify"),
+        (hook_mod, "find_repo_root"),
+        (hook_mod, "detect_adapter"),
+    ],
+)
+def test_internal_error_blocks(monkeypatch, tmp_path, target, name):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(target, name, _boom)
+    decision = _run_hook(monkeypatch, _bash("npm test", tmp_path), "claude")
+    assert decision == {"decision": "block", "reason": INTERNAL_ERROR}
+
+
+def test_allowlist_error_blocks(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(allowlist, "is_allowlisted", _boom)
+    decision = _run_hook(monkeypatch, _bash("git reset --hard", tmp_path), "claude")
+    assert decision == {"decision": "block", "reason": INTERNAL_ERROR}
+
+
+_ERR = "restory internal error: JSONDecodeError"
+
+
+@pytest.mark.parametrize(
+    "agent, expected, code",
+    [
+        ("claude", {"decision": "block", "reason": _ERR}, 0),
+        ("gemini", {"decision": "block", "reason": _ERR}, 0),
+        ("cursor", {"permission": "deny", "agent_message": _ERR}, 0),
+        # Agent unknown: every agent's block keys, plus exit code 2.
+        (
+            None,
+            {"decision": "block", "reason": _ERR, "permission": "deny", "agent_message": _ERR},
+            2,
+        ),
+        (
+            "nope",
+            {"decision": "block", "reason": _ERR, "permission": "deny", "agent_message": _ERR},
+            2,
+        ),
+    ],
+)
+def test_unreadable_payload_blocks(monkeypatch, tmp_path, agent, expected, code):
+    _isolate(monkeypatch, tmp_path)
+    argv = ["hook"] if agent is None else ["hook", "--agent", agent]
+    res = CliRunner().invoke(app, argv, input="{not json")
+    assert res.exit_code == code
+    assert json.loads(res.stdout.splitlines()[0]) == expected
+
+
+def test_error_shape_ignores_the_payload(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(hook_mod, "classify", _boom)
+    cursor_shaped = {
+        "tool_name": "Shell",
+        "tool_input": {"command": "npm test"},
+        "cwd": str(tmp_path),
+        "hook_event_name": "preToolUse",
+    }
+    assert _run_hook(monkeypatch, cursor_shaped, "claude") == {
+        "decision": "block",
+        "reason": INTERNAL_ERROR,
+    }
+
+
+@pytest.mark.parametrize(
+    "agent, config_path",
+    [
+        ("claude", ".claude/settings.json"),
+        ("gemini", ".gemini/settings.json"),
+        ("cursor", ".cursor/hooks.json"),
+    ],
+)
+def test_init_records_the_agent_and_upgrades_old_installs(
+    monkeypatch, tmp_path, agent, config_path
+):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(cli_mod.shutil, "which", lambda name: name)
+    adapter = adapters.get_adapter(agent)
+    adapter.install(tmp_path, "restory hook", "restory session-start")
+
+    assert CliRunner().invoke(app, ["init", "--agent", agent]).exit_code == 0
+
+    text = (tmp_path / config_path).read_text(encoding="utf-8")
+    assert '"restory hook"' not in text
+    assert text.count(f'"restory hook --agent {agent}"') == 2  # pre + post, no duplicates
+
+
+def test_store_failure_still_snapshots_and_notifies(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    shadow, _ = snapshot.ensure_shadow(repo)
+    assert shadow.git_dir.is_relative_to(tmp_path)
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+
+    notified = []
+    monkeypatch.setattr(notify, "notify_block", lambda *a: notified.append(a))
+    monkeypatch.setattr(store, "append_event", _boom)
+    decision = _run_hook(monkeypatch, _powershell("git reset --hard", repo, "PostToolUse"))
+
+    # Warning-only: the classifier's own verdict stands.
+    assert decision["decision"] == "block"
+    assert "git-destructive" in decision["reason"]
+    assert notified
+    assert any(c.path == "a.txt" for c in shadow.undo())
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "one\n"
+
+
+def test_store_failure_does_not_block_a_safe_call(monkeypatch, tmp_path, capsys):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(store, "append_event", _boom)
+    assert _run_hook(monkeypatch, _bash("npm test", tmp_path)) == {"decision": "approve"}
+    assert "failed to record event" in capsys.readouterr().err
+
+
+def test_utf8_bom_payload_is_read_on_a_cp1252_pipe(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    raw = b"\xef\xbb\xbf" + json.dumps(_bash("npm test", tmp_path)).encode("utf-8")
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="cp1252"))
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    hook_mod.main()
+    assert json.loads(out.getvalue()) == {"decision": "approve"}

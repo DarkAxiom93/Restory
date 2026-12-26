@@ -20,7 +20,13 @@ import sys
 from pathlib import Path
 
 from . import allowlist, store
-from .adapters import CANONICAL_MUTATING, detect_adapter
+from .adapters import (
+    CANONICAL_MUTATING,
+    agent_keys,
+    all_adapters,
+    detect_adapter,
+    get_adapter,
+)
 from .classify import classify
 from .config import find_repo_root
 
@@ -28,7 +34,10 @@ ALLOWLIST_TAG = "allowlisted-override"
 
 
 def _read_payload(stream) -> dict:
-    data = stream.read()
+    # Read bytes where possible: a Windows pipe decodes as cp1252 by default,
+    # which would garble the BOM below and any non-ASCII text.
+    buffer = getattr(stream, "buffer", None)
+    data = buffer.read().decode("utf-8") if buffer else stream.read()
     if not data:
         return {}
     # Windows pipes (e.g. PowerShell) prepend a UTF-8 BOM; strip it and any
@@ -36,10 +45,7 @@ def _read_payload(stream) -> dict:
     data = data.lstrip("﻿").strip()
     if not data:
         return {}
-    try:
-        payload = json.loads(data)
-    except json.JSONDecodeError:
-        return {}
+    payload = json.loads(data)
     return payload if isinstance(payload, dict) else {}
 
 
@@ -56,12 +62,13 @@ def _command_string(payload: dict) -> str:
     return str(tool_input.get("command", ""))
 
 
-def main() -> int:
-    raw_payload = _read_payload(sys.stdin)
+def _evaluate(adapter, raw_payload: dict):
+    """Classify and record one tool call.
 
-    # Detect the emitting agent and translate its payload to the canonical shape
-    # the core (classify/store/snapshot) understands.
-    adapter = detect_adapter(raw_payload)
+    Returns ``(payload, result, danger, display_reason)``.
+    """
+    # Translate the agent's payload to the canonical shape the core
+    # (classify/store/snapshot) understands.
     payload = adapter.normalize(raw_payload)
 
     cwd = payload.get("cwd")
@@ -88,9 +95,11 @@ def main() -> int:
             tags = [*result.tags, ALLOWLIST_TAG]
             reason = f"{ALLOWLIST_TAG}: user-approved, was [{result.reason}]"
 
-    # Always record the event, even for safe calls. Never let a store failure
-    # break the hook contract on stdout. The raw agent payload is kept verbatim
-    # for provenance; the recorded tool_name is the canonical one.
+    # Always record the event, even for safe calls. A store failure is only a
+    # warning: it must not change the decision or skip the snapshot below. The
+    # raw agent payload is kept verbatim for provenance; the recorded tool_name
+    # is the canonical one.
+    event_id = None
     try:
         event_id = store.append_event(
             tool_name=payload.get("tool_name", ""),
@@ -100,9 +109,8 @@ def main() -> int:
             raw=raw_payload,
             repo_root=repo_root,
         )
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         print(f"restory: failed to record event: {exc}", file=sys.stderr)
-        event_id = None
 
     # On PostToolUse mutations, snapshot the work tree into the shadow repo
     # (only if watching has already created the shadow). Never break stdout.
@@ -129,7 +137,39 @@ def main() -> int:
     if danger and result.severity:
         display_reason = f"[{result.severity}] {reason}"
 
-    decision = adapter.render_decision(danger, display_reason)
+    return payload, result, danger, display_reason
+
+
+def _render_error(agent: str | None, error: str) -> tuple[dict, int]:
+    """The block decision and exit code for an internal error.
+
+    The shape comes from the installed ``--agent``, never from the payload, which
+    may be the very thing that failed to parse. With no known agent, emit every
+    agent's block keys and exit 2, which Claude Code, Gemini CLI and Cursor all
+    treat as a block.
+    """
+    if agent in agent_keys():
+        return get_adapter(agent).render_decision(True, error), 0
+    decision = {}
+    for adapter in all_adapters():
+        decision.update(adapter.render_decision(True, error))
+    return decision, 2
+
+
+def main(agent: str | None = None) -> int:
+    # Fail closed: agents treat a crashed hook as non-blocking, so an error in
+    # reading or classifying the payload must still produce a block decision.
+    result = None
+    code = 0
+    try:
+        raw_payload = _read_payload(sys.stdin)
+        adapter = detect_adapter(raw_payload)
+        payload, result, danger, display_reason = _evaluate(adapter, raw_payload)
+        decision = adapter.render_decision(danger, display_reason)
+    except Exception as exc:
+        error = f"restory internal error: {type(exc).__name__}"
+        print(f"restory: {error}: {exc}", file=sys.stderr)
+        decision, code = _render_error(agent, error)
 
     sys.stdout.write(json.dumps(decision))
     sys.stdout.write("\n")
@@ -139,7 +179,7 @@ def main() -> int:
     # *after* the decision is flushed so it can never delay or corrupt the
     # stdout contract, and fully wrapped so a notifier failure can never crash
     # the hook. Approves are intentionally silent (would be spam).
-    if result.danger:
+    if result is not None and result.danger:
         try:
             from . import notify
 
@@ -147,7 +187,7 @@ def main() -> int:
         except Exception as exc:  # pragma: no cover - defensive; must not break hook
             print(f"restory: notification failed: {exc}", file=sys.stderr)
 
-    return 0
+    return code
 
 
 if __name__ == "__main__":
